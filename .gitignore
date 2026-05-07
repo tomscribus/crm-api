@@ -1,0 +1,15 @@
+# Secrets & config locale
+api/v2/config.local.php
+
+# Dépendances Composer
+api/v2/tests/vendor/
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+
+# Logs
+*.log
