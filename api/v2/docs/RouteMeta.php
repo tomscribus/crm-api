@@ -57,14 +57,101 @@ final class RouteMeta
             'GET /ref/mail-templates'  => ['summary' => 'List email templates'],
             'GET /ref/sms-templates'   => ['summary' => 'List SMS templates'],
 
+            // ── Estimates / Estimate-items / Materials / Projects (clean) ──
+            'GET /estimates' => [
+                'summary'  => 'List estimates (iso_prestations, paginated)',
+                'params'   => [
+                    ['$ref' => '#/components/parameters/page'],
+                    ['$ref' => '#/components/parameters/pageSize'],
+                    [
+                        'name' => 'project_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by project',
+                    ],
+                    [
+                        'name' => 'contact_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by contact',
+                    ],
+                ],
+                'response' => ['$ref' => '#/components/schemas/EstimateList'],
+            ],
+            'GET /estimates/:id' => ['summary' => 'Get a single estimate', 'response' => ['$ref' => '#/components/schemas/Estimate']],
+
+            'GET /estimate-items' => [
+                'summary'  => 'List estimate items (iso_prestations_materials, paginated)',
+                'params'   => [
+                    ['$ref' => '#/components/parameters/page'],
+                    ['$ref' => '#/components/parameters/pageSize'],
+                    [
+                        'name' => 'estimate_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by estimate',
+                    ],
+                    [
+                        'name' => 'material_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by material',
+                    ],
+                    [
+                        'name' => 'operation_type_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by operation type',
+                    ],
+                ],
+                'response' => ['$ref' => '#/components/schemas/EstimateItemList'],
+            ],
+            'GET /estimate-items/:id' => ['summary' => 'Get a single estimate item', 'response' => ['$ref' => '#/components/schemas/EstimateItem']],
+
+            'GET /materials' => [
+                'summary'  => 'List materials catalog (iso_materials, paginated)',
+                'params'   => [
+                    ['$ref' => '#/components/parameters/page'],
+                    ['$ref' => '#/components/parameters/pageSize'],
+                    [
+                        'name' => 'operation_type_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by operation type',
+                    ],
+                    [
+                        'name' => 'category', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'string'], 'description' => 'Filter by category',
+                    ],
+                    [
+                        'name' => 'brand', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'string'], 'description' => 'Filter by brand',
+                    ],
+                    [
+                        'name' => 'is_hidden', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'boolean'], 'description' => 'Include hidden materials',
+                    ],
+                ],
+                'response' => ['$ref' => '#/components/schemas/MaterialList'],
+            ],
+            'GET /materials/:id' => ['summary' => 'Get a single material', 'response' => ['$ref' => '#/components/schemas/Material']],
+
             // ── Projects ────────────────────────────────────────────────
-            'GET /projects'     => ['summary' => 'List projects (paginated, sortable, searchable)', 'params' => [
-                ['$ref' => '#/components/parameters/page'],
-                ['$ref' => '#/components/parameters/pageSize'],
-                ['$ref' => '#/components/parameters/q'],
-                ['$ref' => '#/components/parameters/sort'],
-            ]],
-            'GET /projects/:id' => ['summary' => 'Get a single project'],
+            'GET /projects'     => [
+                'summary'  => 'List projects (iso_projects, paginated)',
+                'params'   => [
+                    ['$ref' => '#/components/parameters/page'],
+                    ['$ref' => '#/components/parameters/pageSize'],
+                    [
+                        'name' => 'contact_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by contact',
+                    ],
+                    [
+                        'name' => 'sales_user_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by sales user (id_crmuser)',
+                    ],
+                    [
+                        'name' => 'status_com_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by commercial status',
+                    ],
+                    [
+                        'name' => 'vendor_id', 'in' => 'query', 'required' => false,
+                        'schema' => ['type' => 'integer'], 'description' => 'Filter by vendor',
+                    ],
+                    ['$ref' => '#/components/parameters/dateStart'],
+                    ['$ref' => '#/components/parameters/dateEnd'],
+                ],
+                'response' => ['$ref' => '#/components/schemas/ProjectList'],
+            ],
+            'GET /projects/:id' => ['summary' => 'Get a single project', 'response' => ['$ref' => '#/components/schemas/Project']],
             'PATCH /projects/:id/status-com'  => ['summary' => 'Change a project commercial status', 'params' => [$idem]],
             'PATCH /projects/:id/status-conf' => ['summary' => 'Change a project confirmation status', 'params' => [$idem]],
             'PATCH /projects/:id/recall'      => ['summary' => 'Set a recall date on a project', 'params' => [$idem]],
@@ -144,6 +231,23 @@ final class RouteMeta
             'GET /sales/categories'  => ['summary' => 'Sales categories'],
             'GET /sales/performance' => ['summary' => 'Sales performance metrics', 'response' => ['array' => '#/components/schemas/SalesPerformanceRow']],
             'GET /sales/details'     => ['summary' => 'Sales details (drill-down)'],
+            'GET /sales/deals'       => [
+                'summary'  => 'Signed deals grouped by commercial (for commission calculation)',
+                'response' => ['array' => '#/components/schemas/CommercialDeals'],
+                'params'   => [
+                    ['$ref' => '#/components/parameters/dateStart'],
+                    ['$ref' => '#/components/parameters/dateEnd'],
+                    ['$ref' => '#/components/parameters/page'],
+                    ['$ref' => '#/components/parameters/pageSize'],
+                    [
+                        'name'        => 'commercial_id',
+                        'in'          => 'query',
+                        'required'    => false,
+                        'schema'      => ['type' => 'integer'],
+                        'description' => 'Filter to a single commercial (id_crmuser)',
+                    ],
+                ],
+            ],
 
             // ── Reporting ───────────────────────────────────────────────
             'GET /reporting/bootstrap'         => ['summary' => 'Reporting bootstrap (refs + defaults)'],
@@ -218,6 +322,22 @@ final class RouteMeta
             'GET /me/webhooks/:id/deliveries' => [
                 'summary'  => 'List recent delivery attempts (debug)',
                 'response' => ['array' => '#/components/schemas/WebhookDelivery'],
+            ],
+            'POST /me/webhooks/test/project-signed' => [
+                'summary'     => 'Emit a `project.signed` event to all active subscriptions (test)',
+                'requestBody' => [
+                    'type' => 'object', 'required' => ['project_id'],
+                    'properties' => [
+                        'project_id' => ['type' => 'integer', 'description' => 'Id of the project to use as payload'],
+                    ],
+                ],
+                'response' => ['inline' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'ok'       => ['type' => 'boolean'],
+                        'enqueued' => ['type' => 'integer', 'description' => 'Number of deliveries enqueued'],
+                    ],
+                ]],
             ],
         ];
     }

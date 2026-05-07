@@ -67,6 +67,38 @@ final class SalesApiController
         ]);
     }
 
+    public static function show(array $params): void
+    {
+        Caps::require($GLOBALS['currentCaps'] ?? [], Caps::SALES_READ);
+
+        $id = (int) ($params['user_id'] ?? 0);
+        if ($id <= 0) { Response::notFound(); return; }
+
+        $db = LegacyDb::singleton();
+        $r = $db->fetchOne(
+            "SELECT cu.id_crmuser, cu.user_name, cu.first_name_user, cu.last_name_user, cu.email,
+                    cu.id_profil, p.name_profil,
+                    cu.id_team,   t.name_team,
+                    CASE WHEN t.is_big_account > 0 THEN 'grand_compte' WHEN t.id_affiliate > 0 THEN 'affilie' ELSE 'interne' END AS category
+             FROM iso_crmusers cu
+             LEFT JOIN iso_teams t   ON t.id_team   = cu.id_team
+             LEFT JOIN iso_profils p ON p.id_profil = cu.id_profil
+             WHERE cu.id_crmuser = {$id}"
+        );
+        if (!$r) { Response::notFound(); return; }
+
+        Response::ok(['data' => [
+            'id'         => (int) $r['id_crmuser'],
+            'user_name'  => (string) ($r['user_name'] ?? ''),
+            'first_name' => (string) ($r['first_name_user'] ?? ''),
+            'last_name'  => (string) ($r['last_name_user'] ?? ''),
+            'email'      => (string) ($r['email'] ?? ''),
+            'profile'    => ['id' => (int) ($r['id_profil'] ?? 0), 'name' => (string) ($r['name_profil'] ?? '')],
+            'team'       => ['id' => (int) ($r['id_team'] ?? 0),   'name' => (string) ($r['name_team'] ?? '')],
+            'category'   => (string) ($r['category'] ?? ''),
+        ]]);
+    }
+
     public static function categories(): void
     {
         Caps::require($GLOBALS['currentCaps'] ?? [], Caps::SALES_READ);
@@ -127,6 +159,19 @@ final class SalesApiController
             'per_page' => $result['per_page'],
             'pages'    => $result['per_page'] > 0 ? (int) ceil($result['total'] / $result['per_page']) : 1,
         ]);
+    }
+
+    public static function deals(): void
+    {
+        Caps::require($GLOBALS['currentCaps'] ?? [], Caps::SALES_READ);
+
+        $dateStart = (string) ($_GET['date_start'] ?? '');
+        $dateEnd   = (string) ($_GET['date_end']   ?? '');
+        $commercialId = max(0, (int) ($_GET['commercial_id'] ?? 0));
+
+        $result = LegacyReportingStore::fromGlobals()->getCommissionDeals($dateStart, $dateEnd, $commercialId);
+
+        Response::ok($result);
     }
 
     /**

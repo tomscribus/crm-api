@@ -8,6 +8,7 @@ require_once __DIR__ . '/Router.php';
 require_once __DIR__ . '/controllers/MeApiController.php';
 require_once __DIR__ . '/controllers/ReferentialsApiController.php';
 require_once __DIR__ . '/controllers/ProjectsApiController.php';
+require_once __DIR__ . '/controllers/LegacyProjectsApiController.php';
 require_once __DIR__ . '/controllers/ProjectsBulkApiController.php';
 require_once __DIR__ . '/controllers/ProjectsDestructiveApiController.php';
 require_once __DIR__ . '/controllers/ContactsApiController.php';
@@ -25,6 +26,9 @@ require_once __DIR__ . '/controllers/ReportingApiController.php';
 require_once __DIR__ . '/controllers/PennylaneApiController.php';
 require_once __DIR__ . '/controllers/WebhooksApiController.php';
 require_once __DIR__ . '/controllers/DocsController.php';
+require_once __DIR__ . '/controllers/EstimatesApiController.php';
+require_once __DIR__ . '/controllers/EstimateItemsApiController.php';
+require_once __DIR__ . '/controllers/MaterialsApiController.php';
 
 $router = new Router();
 
@@ -54,13 +58,22 @@ $router->get('/ref/vendors',        [ReferentialsApiController::class, 'vendors'
 $router->get('/ref/free-filters',   [ReferentialsApiController::class, 'freeFilters']);
 $router->get('/ref/status/:family', [ReferentialsApiController::class, 'statusFamily']);
 
+// — New clean endpoints —
+$router->get('/estimates',              [EstimatesApiController::class,     'index']);
+$router->get('/estimates/affiliate',    [EstimatesApiController::class,     'affiliate']);
+$router->get('/estimates/:id',          [EstimatesApiController::class,     'show']);
+$router->get('/estimate-items',     [EstimateItemsApiController::class, 'index']);
+$router->get('/estimate-items/:id', [EstimateItemsApiController::class, 'show']);
+$router->get('/materials',          [MaterialsApiController::class,     'index']);
+$router->get('/materials/:id',      [MaterialsApiController::class,     'show']);
+
 $router->get('/projects',     [ProjectsApiController::class, 'index']);
 $router->get('/projects/:id', [ProjectsApiController::class, 'show']);
 
-$router->patch('/projects/:id/status-com',  [ProjectsApiController::class, 'updateStatusCom']);
-$router->patch('/projects/:id/status-conf', [ProjectsApiController::class, 'updateStatusConf']);
-$router->patch('/projects/:id/recall',      [ProjectsApiController::class, 'updateRecall']);
-$router->patch('/projects/:id/note',        [ProjectsApiController::class, 'updateNote']);
+$router->patch('/projects/:id/status-com',  [LegacyProjectsApiController::class, 'updateStatusCom']);
+$router->patch('/projects/:id/status-conf', [LegacyProjectsApiController::class, 'updateStatusConf']);
+$router->patch('/projects/:id/recall',      [LegacyProjectsApiController::class, 'updateRecall']);
+$router->patch('/projects/:id/note',        [LegacyProjectsApiController::class, 'updateNote']);
 
 $router->get( '/projects/:id/comments', [CommentsApiController::class, 'index']);
 $router->post('/projects/:id/comments', [CommentsApiController::class, 'create']);
@@ -126,10 +139,12 @@ $router->get( '/leads/:id',     [LeadsApiController::class, 'show']);
 $router->post('/leads/inject',  [LeadsApiController::class, 'inject']);
 
 // Sales (commerciaux + perfs) — port jarvis-bridge sales_*
-$router->get('/sales/users',        [SalesApiController::class, 'users']);
+$router->get('/sales/users',              [SalesApiController::class, 'users']);
+$router->get('/sales/users/:user_id',     [SalesApiController::class, 'show']);
 $router->get('/sales/categories',   [SalesApiController::class, 'categories']);
 $router->get('/sales/performance',  [SalesApiController::class, 'performance']);
 $router->get('/sales/details',      [SalesApiController::class, 'details']);
+$router->get('/sales/deals',        [SalesApiController::class, 'deals']);
 
 // Reporting (funnel + conversions + treasury + builder) — port jarvis-bridge reporting
 $router->get( '/reporting/bootstrap',                 [ReportingApiController::class, 'bootstrap']);
@@ -164,6 +179,7 @@ $router->get(   '/me/webhooks/:id',              [WebhooksApiController::class, 
 $router->patch( '/me/webhooks/:id',              [WebhooksApiController::class, 'update']);
 $router->delete('/me/webhooks/:id',              [WebhooksApiController::class, 'delete']);
 $router->post(  '/me/webhooks/:id/test',         [WebhooksApiController::class, 'test']);
+$router->post(  '/me/webhooks/test/project-signed', [WebhooksApiController::class, 'testProjectSigned']);
 $router->get(   '/me/webhooks/:id/deliveries',   [WebhooksApiController::class, 'deliveries']);
 
 $method = $_SERVER['REQUEST_METHOD'];

@@ -1670,4 +1670,74 @@ final class LegacyReportingStore
         $r->free();
         return $row ?: null;
     }
+
+    // ── Commission deals (grouped by commercial) ────────────────────────
+
+    public function getCommissionDeals(string $dateStart, string $dateEnd, int $commercialId = 0): array
+    {
+        // ── Étape 1 : tous les commerciaux actifs (pas de pagination) ──
+        $cuWhere = $commercialId > 0 ? "cu.id_crmuser = {$commercialId}" : 'cu.id_crmuser > 0 AND cu.is_inactive = 0';
+        $idRows  = $this->fetchAll("SELECT cu.id_crmuser FROM iso_crmusers cu WHERE {$cuWhere} ORDER BY cu.last_name_user ASC, cu.first_name_user ASC");
+
+        if ($idRows === []) {
+            return ['data' => [], 'total' => 0, 'page' => 1, 'per_page' => 0, 'pages' => 0];
+        }
+
+        $ids = implode(',', array_map(fn($r) => (int) $r['id_crmuser'], $idRows));
+
+        // ── Étape 2 : deals pour ces commerciaux seulement ──────────────
+        $prJoin = "pr.id_project = p.id_project AND pr.date_devis_signed != '0000-00-00 00:00:00'";
+        if ($dateStart !== '' && $dateEnd !== '') {
+            $ds = $this->esc($dateStart);
+            $de = $this->esc($dateEnd);
+            $prJoin .= " AND pr.date_devis_signed BETWEEN '{$ds}' AND '{$de} 23:59:59'";
+        }
+
+        $rows = $this->fetchAll(
+            "SELECT p.id_project, p.name_project, p.date_create,
+                    NULLIF(MIN(pr.date_devis_signed), '0000-00-00 00:00:00') AS date_signed,
+                    COALESCE(SUM(pr.global_ttc), 0) AS ca,
+                    cu.id_crmuser                   AS commercial_id,
+                    " . self::CRMUSER_NAME_EXPR . " AS commercial_name,
+                    cu.email                        AS commercial_email
+             FROM iso_projects p
+             INNER JOIN iso_crmusers    cu ON cu.id_crmuser = p.id_crmuser
+             LEFT JOIN  iso_prestations pr ON {$prJoin}
+             WHERE p.id_crmuser IN ({$ids})
+             GROUP BY p.id_project
+             ORDER BY cu.id_crmuser ASC, date_signed DESC"
+        );
+
+        $grouped = [];
+        foreach ($rows as $row) {
+            $cid = (int) $row['commercial_id'];
+            if (!isset($grouped[$cid])) {
+                $grouped[$cid] = [
+                    'commercial' => ['id' => $cid, 'name' => (string) ($row['commercial_name'] ?? ''), 'email' => (string) ($row['commercial_email'] ?? '')],
+                    'deals'      => [],
+                    'total_ca'   => 0.0,
+                ];
+            }
+            $ca = (float) ($row['ca'] ?? 0);
+            if ($ca <= 0) continue;
+            $grouped[$cid]['deals'][] = [
+                'project_id'   => (int)    $row['id_project'],
+                'project_name' => (string) ($row['name_project'] ?? ''),
+                'ca'           => $ca,
+                'date_signed'  => (string) ($row['date_signed'] ?? ''),
+                'date_create'  => (string) ($row['date_create'] ?? ''),
+            ];
+            $grouped[$cid]['total_ca'] = round($grouped[$cid]['total_ca'] + $ca, 2);
+        }
+
+        $grouped = array_values(array_filter($grouped, fn($c) => $c['total_ca'] > 0));
+        $total = count($grouped);
+        return [
+            'data'     => $grouped,
+            'total'    => $total,
+            'page'     => 1,
+            'per_page' => $total,
+            'pages'    => 1,
+        ];
+    }
 }
