@@ -379,6 +379,7 @@ final class OpenApiSchemas
                     'total_ht'           => ['type' => 'number', 'format' => 'float'],
                     'total_ttc'          => ['type' => 'number', 'format' => 'float'],
                     'power_kwc'          => ['type' => 'number', 'format' => 'float', 'description' => 'Power in kWc (PV only, 0 otherwise).'],
+                    'material_brand'     => ['type' => 'string', 'nullable' => true, 'description' => 'Brand of the material (brand_material).'],
                 ],
             ],
             'Estimate' => [
@@ -400,11 +401,23 @@ final class OpenApiSchemas
                     'total_ttc'         => ['type' => 'number', 'format' => 'float'],
                     'created_at'        => ['type' => 'string', 'format' => 'date-time', 'nullable' => true],
                     'created_by'        => ['type' => 'integer'],
-                    'affiliation_lead'  => [
+                    'affiliation_lead'   => [
                         'type'     => 'string',
                         'nullable' => true,
-                        'enum'     => ['Mon agence', 'Groupe Verlaine', 'Autre agence'],
+                        'enum'     => ['Groupe Verlaine', 'Mon agence', 'Autre agence'],
                         'description' => 'Affiliation of the lead source relative to the authenticated commercial. Null on GET /estimates/:id.',
+                    ],
+                    'commercial_origin'  => [
+                        'type'     => 'string',
+                        'nullable' => true,
+                        'enum'     => ['Groupe Verlaine', 'Mon agence', 'Autre agence'],
+                        'description' => 'Origin of the commercial relative to the project zone. Null on GET /estimates/:id.',
+                    ],
+                    'zone_type'          => [
+                        'type'     => 'string',
+                        'nullable' => true,
+                        'enum'     => ['zone_libre', 'zone_exclusive', 'ma_zone_autre_affilie', 'zone_autre_affilie'],
+                        'description' => 'Zone classification relative to the authenticated affilié. Null for non-affilié commercials.',
                     ],
                     'commercial'        => ['$ref' => '#/components/schemas/EstimateCommercial'],
                     'lines'             => [

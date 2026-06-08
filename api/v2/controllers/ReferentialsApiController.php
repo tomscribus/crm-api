@@ -4,6 +4,7 @@
  */
 
 require_once __DIR__ . '/../legacy/LegacyCrmUsersStore.php';
+require_once __DIR__ . '/../legacy/LegacyDb.php';
 require_once __DIR__ . '/../Cacheable.php';
 
 class ReferentialsApiController
@@ -48,15 +49,48 @@ class ReferentialsApiController
         $role  = strtolower((string)($_GET['role'] ?? ''));
         $where = LegacyCrmUsersStore::listWhere($currentUser, $role);
         $rows  = CrmUser::getAllSimple($where === '1=1' ? '' : $where);
-        $out = [];
+
+        // Une seule passe : matérialise les lignes (getAllSimple peut être un
+        // itérable, pas un array) et collecte les id_crmuser.
+        $list = [];
+        $ids  = [];
         if ($rows) {
             foreach ($rows as $r) {
-                $out[] = [
-                    'id'        => (int)$r['id_crmuser'],
-                    'user_name' => $r['user_name'],
-                    'id_profil' => (int)$r['id_profil'],
-                ];
+                $list[] = $r;
+                $ids[]  = (int)$r['id_crmuser'];
             }
+        }
+
+        // id_affiliate de chaque crmuser (via sa team) — nécessaire pour générer
+        // les relevés affiliés (le feed affilié est keyé sur id_affiliate).
+        // Best-effort : si l'enrichissement échoue, on renvoie quand même la liste
+        // (id_affiliate = 0), pour ne jamais casser /ref/crmusers.
+        $affMap = [];
+        if ($ids) {
+            try {
+                $inList = implode(',', $ids);
+                foreach (LegacyDb::singleton()->fetchAll(
+                    "SELECT cu.id_crmuser, COALESCE(t.id_affiliate, 0) AS id_affiliate
+                     FROM iso_crmusers cu
+                     LEFT JOIN iso_teams t ON t.id_team = cu.id_team
+                     WHERE cu.id_crmuser IN ({$inList})"
+                ) as $a) {
+                    $affMap[(int)$a['id_crmuser']] = (int)$a['id_affiliate'];
+                }
+            } catch (\Throwable $e) {
+                $affMap = [];
+            }
+        }
+
+        $out = [];
+        foreach ($list as $r) {
+            $id = (int)$r['id_crmuser'];
+            $out[] = [
+                'id'           => $id,
+                'user_name'    => $r['user_name'],
+                'id_profil'    => (int)$r['id_profil'],
+                'id_affiliate' => $affMap[$id] ?? 0,
+            ];
         }
         Response::ok(['data' => $out]);
     }

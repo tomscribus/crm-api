@@ -1,7 +1,8 @@
 <?php
 /**
- * GET /estimates       - paginated list (filterable by project_id, contact_id)
- * GET /estimates/:id   - single estimate
+ * GET /estimates              - paginated list (created_by or affiliate_id filter)
+ * GET /estimates/affiliate    - deprecated alias for GET /estimates?affiliate_id=
+ * GET /estimates/:id          - single estimate
  */
 
 require_once __DIR__ . '/../stores/EstimatesStore.php';
@@ -10,14 +11,23 @@ final class EstimatesApiController
 {
     public static function index(): void
     {
-        $store  = new EstimatesStore();
-        $result = $store->list([
-            'project_id' => isset($_GET['project_id']) ? (int) $_GET['project_id'] : null,
-            'contact_id' => isset($_GET['contact_id']) ? (int) $_GET['contact_id'] : null,
-            'created_by' => isset($_GET['created_by']) ? (int) $_GET['created_by'] : null,
-            'per_page'   => isset($_GET['per_page'])   ? (int) $_GET['per_page']   : 50,
-            'page'       => isset($_GET['page'])        ? (int) $_GET['page']       : 1,
-        ]);
+        $affiliateId = isset($_GET['affiliate_id']) ? (int) $_GET['affiliate_id'] : 0;
+        $store       = new EstimatesStore();
+
+        if ($affiliateId > 0) {
+            $result = $store->listForAffiliate($affiliateId, [
+                'per_page' => isset($_GET['per_page']) ? (int) $_GET['per_page'] : 50,
+                'page'     => isset($_GET['page'])     ? (int) $_GET['page']     : 1,
+            ]);
+        } else {
+            $result = $store->list([
+                'project_id' => isset($_GET['project_id']) ? (int) $_GET['project_id'] : null,
+                'contact_id' => isset($_GET['contact_id']) ? (int) $_GET['contact_id'] : null,
+                'created_by' => isset($_GET['created_by']) ? (int) $_GET['created_by'] : null,
+                'per_page'   => isset($_GET['per_page'])   ? (int) $_GET['per_page']   : 50,
+                'page'       => isset($_GET['page'])       ? (int) $_GET['page']       : 1,
+            ]);
+        }
 
         Response::ok($result);
     }

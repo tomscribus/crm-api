@@ -17,13 +17,20 @@ final class EstimatesStore
         $this->db = $db ?? LegacyDb::singleton();
     }
 
-    private const SIGNED = "e.date_devis_signed IS NOT NULL
-                           AND e.date_devis_signed != ''
-                           AND e.date_devis_signed NOT IN ('0000-00-00', '0000-00-00 00:00:00')";
+    // TEMPORAIRE : plancher de bascule au 01/04/2026 — ne commissionne que les
+    // chantiers posés à partir de cette date, pour ne pas re-payer tout l'historique
+    // déjà réglé via le simulateur manuel. Date à revoir/figer avec le CTO.
+    private const INSTALLED = "e.id_project IN (
+                               SELECT id_project FROM iso_projects
+                               WHERE id_status_com IN (11, 23, 33)
+                                 AND status_pose IN (2, 3, 9)
+                             )
+                             AND e.date_pose >= '2026-04-01'
+                             AND e.date_pose <= CURDATE()";
 
     public function list(array $filters = []): array
     {
-        $where        = [self::SIGNED];
+        $where        = [self::INSTALLED];
         $commercialId = (int) ($filters['created_by'] ?? 0);
 
         if (!empty($filters['project_id'])) {
@@ -33,7 +40,10 @@ final class EstimatesStore
             $where[] = 'e.id_contact = ' . (int) $filters['contact_id'];
         }
         if ($commercialId > 0) {
-            $where[] = 'e.user_create = ' . $commercialId;
+            // La commission suit le commercial ASSIGNÉ au projet (proj.id_crmuser),
+            // pas le créateur du devis (e.user_create, souvent du back-office).
+            // Sous-requête pour rester valable dans le COUNT (qui ne joint pas proj).
+            $where[] = 'e.id_project IN (SELECT id_project FROM iso_projects WHERE id_crmuser = ' . $commercialId . ')';
         }
 
         $w       = implode(' AND ', $where);
@@ -43,15 +53,19 @@ final class EstimatesStore
 
         $total = (int) ($this->db->fetchOne("SELECT COUNT(*) AS c FROM iso_prestations e WHERE {$w}")['c'] ?? 0);
 
-        // When commercial_id is absent (e.g. value discovery), fall back to the estimate's own commercial
-        $selfJoin = $commercialId > 0
-            ? "LEFT JOIN iso_crmusers cu_self ON cu_self.id_crmuser = {$commercialId}"
-            : "LEFT JOIN iso_crmusers cu_self ON cu_self.id_crmuser = e.user_create";
+        // "self" = le commercial ASSIGNÉ au projet (à qui revient la commission),
+        // pas le créateur du devis. Détermine commercial_origin, zone_type, etc.
+        $selfJoin = "LEFT JOIN iso_crmusers cu_self ON cu_self.id_crmuser = proj.id_crmuser";
 
         $affiliationExpr = "CASE
                  WHEN COALESCE(t_creator.id_affiliate, 0) = 0 THEN 'Groupe Verlaine'
                  WHEN t_creator.id_affiliate = t_self.id_affiliate THEN 'Mon agence'
                  ELSE 'Autre agence'
+               END";
+
+        $commercialOriginExpr = "CASE
+                 WHEN COALESCE(t_self.id_affiliate, 0) = 0 THEN 'Groupe Verlaine'
+                 ELSE 'Affilié'
                END";
 
         $commercialCategoryExpr = "CASE
@@ -69,8 +83,10 @@ final class EstimatesStore
         $rows = $this->db->fetchAll(
             "SELECT {$this->cols()},
                     {$affiliationExpr} AS affiliation_lead,
+                    {$commercialOriginExpr} AS commercial_origin,
                     {$commercialCategoryExpr} AS commercial_category,
                     COALESCE(t_self.id_affiliate, 0) AS commercial_id_affiliate,
+                    proj.id_crmuser AS commercial_user_id,
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_self.first_name_user AS commercial_first_name,
                     cu_self.last_name_user AS commercial_last_name,
@@ -91,6 +107,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
+            $est        += $this->iteAggregates($est['lines']);
         }
 
         return [
@@ -109,10 +126,10 @@ final class EstimatesStore
         $offset  = ($page - 1) * $perPage;
 
         $affiliateScope = $affiliateId !== null
-            ? self::SIGNED . " AND (proj.id_affiliate = {$affiliateId}
+            ? self::INSTALLED . " AND (proj.id_affiliate = {$affiliateId}
                                OR t_creator.id_affiliate = {$affiliateId}
                                OR t_self.id_affiliate = {$affiliateId})"
-            : self::SIGNED;
+            : self::INSTALLED;
 
         $total = (int) ($this->db->fetchOne(
             "SELECT COUNT(*) AS c
@@ -120,7 +137,7 @@ final class EstimatesStore
              LEFT JOIN iso_projects   proj      ON proj.id_project     = e.id_project
              LEFT JOIN iso_crmusers   cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
              LEFT JOIN iso_teams      t_creator ON t_creator.id_team   = cu_c.id_team
-             LEFT JOIN iso_crmusers   cu_self   ON cu_self.id_crmuser  = e.user_create
+             LEFT JOIN iso_crmusers   cu_self   ON cu_self.id_crmuser  = proj.id_crmuser
              LEFT JOIN iso_teams      t_self    ON t_self.id_team      = cu_self.id_team
              WHERE {$affiliateScope}"
         )['c'] ?? 0);
@@ -158,6 +175,7 @@ final class EstimatesStore
                     {$commercialOriginExpr} AS commercial_origin,
                     {$commercialCategoryExpr} AS commercial_category,
                     COALESCE(t_self.id_affiliate, 0) AS commercial_id_affiliate,
+                    proj.id_crmuser AS commercial_user_id,
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_self.first_name_user AS commercial_first_name,
                     cu_self.last_name_user AS commercial_last_name,
@@ -166,7 +184,7 @@ final class EstimatesStore
              LEFT JOIN iso_projects              proj      ON proj.id_project     = e.id_project
              LEFT JOIN iso_crmusers              cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
              LEFT JOIN iso_teams                 t_creator ON t_creator.id_team   = cu_c.id_team
-             LEFT JOIN iso_crmusers              cu_self   ON cu_self.id_crmuser  = e.user_create
+             LEFT JOIN iso_crmusers              cu_self   ON cu_self.id_crmuser  = proj.id_crmuser
              LEFT JOIN iso_teams                 t_self    ON t_self.id_team      = cu_self.id_team
              LEFT JOIN iso_affiliates_agencies   aff_com   ON aff_com.id_affiliate = t_self.id_affiliate
              WHERE {$affiliateScope}
@@ -179,6 +197,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
+            $est        += $this->iteAggregates($est['lines']);
         }
 
         return [
@@ -209,13 +228,14 @@ final class EstimatesStore
                     NULL AS affiliation_lead,
                     {$commercialCategoryExpr} AS commercial_category,
                     COALESCE(t_com.id_affiliate, 0) AS commercial_id_affiliate,
+                    proj.id_crmuser AS commercial_user_id,
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_com.first_name_user AS commercial_first_name,
                     cu_com.last_name_user AS commercial_last_name,
                     {$zoneTypeExpr} AS zone_type
              FROM iso_prestations e
              LEFT JOIN iso_projects            proj    ON proj.id_project     = e.id_project
-             LEFT JOIN iso_crmusers            cu_com  ON cu_com.id_crmuser   = e.user_create
+             LEFT JOIN iso_crmusers            cu_com  ON cu_com.id_crmuser   = proj.id_crmuser
              LEFT JOIN iso_teams               t_com   ON t_com.id_team       = cu_com.id_team
              LEFT JOIN iso_affiliates_agencies aff_com ON aff_com.id_affiliate = t_com.id_affiliate
              WHERE e.id_prestation = {$id}"
@@ -226,6 +246,7 @@ final class EstimatesStore
         $est          = $this->serialize($row);
         $linesMap     = $this->fetchLinesMap([$id]);
         $est['lines'] = $linesMap[$id] ?? [];
+        $est         += $this->iteAggregates($est['lines']);
         return $est;
     }
 
@@ -242,11 +263,14 @@ final class EstimatesStore
             'i.qty',
             'i.qty_material',
             'i.pu_ht',
+            'i.pu',
             'i.ht',
             'i.ttc',
             'ot.name_type_ope',
             'mat.name_material',
+            'mat.brand_material',
             'mat.power_kw',
+            'mat.thick',
         ]);
 
         $rows = $this->db->fetchAll(
@@ -278,16 +302,102 @@ final class EstimatesStore
                 'operation_type_name' => (string) ($r['name_type_ope'] ?? ''),
                 'operation_category'  => $operationCategories[$opTypeId] ?? null,
                 'material_name'       => (string) ($r['name_material'] ?? ''),
+                'material_brand'      => (string) ($r['brand_material'] ?? ''),
                 'description'         => (string) ($r['desc_material'] ?? ''),
                 'quantity'            => (float)  $r['qty'],
                 'quantity_estimate'   => (float)  $r['qty_material'],
                 'unit_price_ht'       => (float)  $r['pu_ht'],
+                'unit_price_ttc'      => (float)  $r['pu'],
                 'total_ht'            => (float)  $r['ht'],
                 'total_ttc'           => (float)  $r['ttc'],
                 'power_kwc'          => (float) ($r['power_kw'] ?? 0),
+                'thickness_mm'       => (float) ($r['thick'] ?? 0),
             ];
         }
         return $map;
+    }
+
+    /**
+     * Agrégats ITE dérivés des lignes : surface isolée et prix TTC au m² (net).
+     *
+     * La commission ITE est `grille(prix/m²) × surface`, mais le prix/m² est la
+     * SOMME des composants au m² (matériau + accessoires + MO − remises pleine
+     * surface) ; le moteur de règles travaille ligne par ligne et ne peut pas
+     * sommer, donc on l'expose ici.
+     *
+     *  - surface  = Σ des m² des lignes matériau (à marque : HIRSCH, POLYPROD…),
+     *               ce qui gère les bundles éclatés (138+3 = 141, 109+25 = 134).
+     *  - prix/m²  = Σ(total_ttc des lignes « cœur ») / surface. Les lignes cœur
+     *               sont le matériau plus les lignes libres dont les m² valent un
+     *               bundle ou la surface totale (capte accessoires, MO et remises
+     *               pleine surface ; exclut crépi/gonds/forfaits, à une autre qty).
+     *  - crépi    = lignes « Crépi simple » : m² = somme des qty ; prix/m² = pu max
+     *               (sert au gate ≥ 90 ; la commission crépi est un forfait m² × 3).
+     */
+    private function iteAggregates(array $lines): array
+    {
+        $none = [
+            'ite_surface_m2'        => null,
+            'ite_prix_ttc_m2'       => null,
+            'ite_epaisseur_mm'      => null,
+            'ite_crepi_m2'          => null,
+            'ite_crepi_prix_ttc_m2' => null,
+        ];
+
+        $ite = array_filter($lines, fn($l) => ($l['operation_category'] ?? null) === 'ITE');
+        if (!$ite) return $none;
+
+        // Crépi : indépendant de l'isolation (calculé même sans matériau).
+        $crepiM2 = 0.0;
+        $crepiPu = null;
+        foreach ($ite as $l) {
+            $name = mb_strtolower($l['material_name'] ?? '');
+            if (mb_strpos($name, 'crépi') === false && mb_strpos($name, 'crepi') === false) continue;
+            $q = (float) ($l['quantity_estimate'] ?? 0);
+            if ($q <= 0) continue;
+            $crepiM2 += $q;
+            $pu = (float) ($l['unit_price_ttc'] ?? 0);
+            if ($crepiPu === null || $pu > $crepiPu) $crepiPu = $pu;
+        }
+        $crepi = [
+            'ite_crepi_m2'          => $crepiM2 > 0 ? $crepiM2 : null,
+            'ite_crepi_prix_ttc_m2' => $crepiPu,
+        ];
+
+        $bundleQtys = [];
+        $surface    = 0.0;
+        $thickness  = null;   // épaisseur (mm) : colonne dédiée mat.thick, repli sur le nom
+        foreach ($ite as $l) {
+            if (($l['material_brand'] ?? '') === '') continue;      // matériau = ligne à marque
+            $q = (float) ($l['quantity_estimate'] ?? 0);
+            if ($q <= 0) continue;
+            $bundleQtys[(string) $q] = true;
+            $surface += $q;
+            // Source fiable = mat.thick ; repli sur le nombre devant « mm » dans le nom
+            // (« …Epaisseur 140mm » → 140) si la colonne est vide. On garde la plus épaisse.
+            $t = (int) ($l['thickness_mm'] ?? 0);
+            if ($t <= 0 && preg_match('/(\d{2,3})\s*mm/i', $l['material_name'] ?? '', $m)) {
+                $t = (int) $m[1];
+            }
+            if ($t > 0) $thickness = $thickness === null ? $t : max($thickness, $t);
+        }
+        if ($surface <= 0) return ['ite_surface_m2' => null, 'ite_prix_ttc_m2' => null, 'ite_epaisseur_mm' => null] + $crepi;
+
+        $included = $bundleQtys + [(string) $surface => true];
+        $coreTtc  = 0.0;
+        foreach ($ite as $l) {
+            $hasBrand = ($l['material_brand'] ?? '') !== '';
+            $q        = (string) (float) ($l['quantity_estimate'] ?? 0);
+            if ($hasBrand || isset($included[$q])) {
+                $coreTtc += (float) ($l['total_ttc'] ?? 0);
+            }
+        }
+
+        return [
+            'ite_surface_m2'   => $surface,
+            'ite_prix_ttc_m2'  => round($coreTtc / $surface, 2),
+            'ite_epaisseur_mm' => $thickness,
+        ] + $crepi;
     }
 
     private function cols(): string
@@ -329,9 +439,10 @@ final class EstimatesStore
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
             'created_at'        => $r['date_create'] ?: null,
-            'affiliation_lead'  => $r['affiliation_lead'] ?? null,
+            'affiliation_lead'   => $r['affiliation_lead'] ?? null,
+            'commercial_origin'  => $r['commercial_origin'] ?? null,
             'commercial'        => [
-                'id'           => (int) $r['user_create'],
+                'id'           => (int) ($r['commercial_user_id'] ?? $r['user_create']),
                 'first_name'   => (string) ($r['commercial_first_name'] ?? ''),
                 'last_name'    => (string) ($r['commercial_last_name'] ?? ''),
                 'category'     => $r['commercial_category'] ?? null,
