@@ -59,9 +59,10 @@ $router->get('/ref/free-filters',   [ReferentialsApiController::class, 'freeFilt
 $router->get('/ref/status/:family', [ReferentialsApiController::class, 'statusFamily']);
 
 // — New clean endpoints —
-$router->get('/estimates',              [EstimatesApiController::class,     'index']);
-$router->get('/estimates/affiliate',    [EstimatesApiController::class,     'affiliate']);
-$router->get('/estimates/:id',          [EstimatesApiController::class,     'show']);
+$router->get('/estimates',                  [EstimatesApiController::class,     'index']);
+$router->get('/estimates/affiliate',        [EstimatesApiController::class,     'affiliate']);
+$router->get('/estimates/installed-crmusers', [EstimatesApiController::class,   'installedCrmusers']);
+$router->get('/estimates/:id',              [EstimatesApiController::class,     'show']);
 $router->get('/estimate-items',     [EstimateItemsApiController::class, 'index']);
 $router->get('/estimate-items/:id', [EstimateItemsApiController::class, 'show']);
 $router->get('/materials',          [MaterialsApiController::class,     'index']);

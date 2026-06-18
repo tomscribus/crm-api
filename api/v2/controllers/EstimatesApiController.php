@@ -43,6 +43,13 @@ final class EstimatesApiController
         Response::ok($result);
     }
 
+    // Liste des crmuser_ids qui ont des devis installés (candidats à un relevé).
+    public static function installedCrmusers(): void
+    {
+        $store = new EstimatesStore();
+        Response::ok(['data' => $store->installedCrmusers()]);
+    }
+
     public static function affiliate(): void
     {
         $affiliateId = isset($_GET['affiliate_id']) ? (int) $_GET['affiliate_id'] : 0;

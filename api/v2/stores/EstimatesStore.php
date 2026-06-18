@@ -209,6 +209,44 @@ final class EstimatesStore
         ];
     }
 
+    // Liste des crmusers susceptibles d'avoir un relevé — pour que « Générer tous »
+    // n'itère QUE sur eux (au lieu des ~581) :
+    //   - internes (team sans affiliate) ayant ≥1 devis installé qui leur est assigné ;
+    //   - propriétaires d'agence dont une zone possède ≥1 devis installé (par zone
+    //     du projet OU par l'équipe du vendeur/créateur, comme le feed affilié).
+    public function installedCrmusers(): array
+    {
+        $inst = self::INSTALLED;
+        // Ensemble des affiliés "touchés" par un devis installé — exactement le
+        // scope du feed affilié (zone du projet OU équipe du vendeur OU du créateur).
+        // Garantit que la liste est un SUR-ENSEMBLE des producteurs (aucun oubli).
+        $touchedAffiliates =
+            "SELECT proj.id_affiliate AS a
+             FROM iso_prestations e JOIN iso_projects proj ON proj.id_project = e.id_project
+             WHERE {$inst} AND proj.id_affiliate IS NOT NULL
+             UNION
+             SELECT t.id_affiliate AS a
+             FROM iso_prestations e
+             JOIN iso_projects proj ON proj.id_project = e.id_project
+             JOIN iso_crmusers cu   ON cu.id_crmuser   IN (proj.id_crmuser, proj.id_crmuser_creator)
+             JOIN iso_teams    t    ON t.id_team        = cu.id_team
+             WHERE {$inst} AND COALESCE(t.id_affiliate, 0) > 0";
+
+        $rows = $this->db->fetchAll(
+            // commerciaux assignés des devis installés (internes + membres)
+            "SELECT DISTINCT proj.id_crmuser AS id
+             FROM iso_prestations e
+             JOIN iso_projects proj ON proj.id_project = e.id_project
+             WHERE {$inst} AND proj.id_crmuser IS NOT NULL
+             UNION
+             -- propriétaires des zones touchées par des devis installés
+             SELECT ag.id_crmuser AS id
+             FROM iso_affiliates_agencies ag
+             WHERE ag.id_affiliate IN ({$touchedAffiliates})"
+        );
+        return array_values(array_filter(array_map(fn ($r) => (int) $r['id'], $rows), fn ($i) => $i > 0));
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Résolution unifiée par crmuser : c'est CE point d'entrée que fee-manager
     // utilise (un seul feed, une seule clé). Le CRM décide de la population.
@@ -229,6 +267,7 @@ final class EstimatesStore
     // Relevé d'un propriétaire = l'union des devis de toutes les zones qu'il possède.
     public function listForOwner(int $ownerCrmuserId, array $filters = []): array
     {
+        // array_filter (callback par défaut) retire les 0 ; array_map intval normalise.
         $zones = array_values(array_unique(array_filter(array_map(
             'intval',
             array_column(
@@ -236,8 +275,7 @@ final class EstimatesStore
                     "SELECT id_affiliate FROM iso_affiliates_agencies WHERE id_crmuser = " . (int) $ownerCrmuserId
                 ),
                 'id_affiliate'
-            ),
-            fn ($z) => $z > 0
+            )
         ))));
 
         return $zones ? $this->listByZones($zones, $filters) : $this->emptyResult($filters);
