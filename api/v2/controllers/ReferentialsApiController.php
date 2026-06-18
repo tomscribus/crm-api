@@ -65,20 +65,30 @@ class ReferentialsApiController
         // les relevés affiliés (le feed affilié est keyé sur id_affiliate).
         // Best-effort : si l'enrichissement échoue, on renvoie quand même la liste
         // (id_affiliate = 0), pour ne jamais casser /ref/crmusers.
-        $affMap = [];
+        // owned_affiliate_id : l'affiliate dont CE crmuser est le propriétaire
+        // (iso_affiliates_agencies.id_crmuser) → c'est LUI seul qui touche le
+        // zone/lead de l'agence, sur l'affiliate qu'il possède (pas celui de sa
+        // team, qui peut différer). 0 s'il n'est propriétaire d'aucune agence.
+        $affMap   = [];
+        $ownedMap = [];
         if ($ids) {
             try {
                 $inList = implode(',', $ids);
                 foreach (LegacyDb::singleton()->fetchAll(
-                    "SELECT cu.id_crmuser, COALESCE(t.id_affiliate, 0) AS id_affiliate
+                    "SELECT cu.id_crmuser,
+                            COALESCE(t.id_affiliate, 0) AS id_affiliate,
+                            COALESCE((SELECT ag.id_affiliate FROM iso_affiliates_agencies ag
+                                      WHERE ag.id_crmuser = cu.id_crmuser LIMIT 1), 0) AS owned_affiliate
                      FROM iso_crmusers cu
                      LEFT JOIN iso_teams t ON t.id_team = cu.id_team
                      WHERE cu.id_crmuser IN ({$inList})"
                 ) as $a) {
-                    $affMap[(int)$a['id_crmuser']] = (int)$a['id_affiliate'];
+                    $affMap[(int)$a['id_crmuser']]   = (int)$a['id_affiliate'];
+                    $ownedMap[(int)$a['id_crmuser']] = (int)$a['owned_affiliate'];
                 }
             } catch (\Throwable $e) {
-                $affMap = [];
+                $affMap   = [];
+                $ownedMap = [];
             }
         }
 
@@ -86,10 +96,11 @@ class ReferentialsApiController
         foreach ($list as $r) {
             $id = (int)$r['id_crmuser'];
             $out[] = [
-                'id'           => $id,
-                'user_name'    => $r['user_name'],
-                'id_profil'    => (int)$r['id_profil'],
-                'id_affiliate' => $affMap[$id] ?? 0,
+                'id'                => $id,
+                'user_name'         => $r['user_name'],
+                'id_profil'         => (int)$r['id_profil'],
+                'id_affiliate'      => $affMap[$id] ?? 0,
+                'owned_affiliate_id' => $ownedMap[$id] ?? 0,
             ];
         }
         Response::ok(['data' => $out]);

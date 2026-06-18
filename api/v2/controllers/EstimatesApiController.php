@@ -11,8 +11,19 @@ final class EstimatesApiController
 {
     public static function index(): void
     {
+        $crmuserId   = isset($_GET['crmuser_id'])   ? (int) $_GET['crmuser_id']   : 0;
         $affiliateId = isset($_GET['affiliate_id']) ? (int) $_GET['affiliate_id'] : 0;
         $store       = new EstimatesStore();
+
+        // Point d'entrée unifié pour fee-manager : le CRM résout la population
+        // (propriétaire d'agence / membre / interne) et tague feed_scope.
+        if ($crmuserId > 0) {
+            Response::ok($store->listForCrmuser($crmuserId, [
+                'per_page' => isset($_GET['per_page']) ? (int) $_GET['per_page'] : 50,
+                'page'     => isset($_GET['page'])     ? (int) $_GET['page']     : 1,
+            ]));
+            return;
+        }
 
         if ($affiliateId > 0) {
             $result = $store->listForAffiliate($affiliateId, [

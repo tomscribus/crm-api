@@ -209,6 +209,163 @@ final class EstimatesStore
         ];
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Résolution unifiée par crmuser : c'est CE point d'entrée que fee-manager
+    // utilise (un seul feed, une seule clé). Le CRM décide de la population.
+    //   - propriétaire d'agence  → devis de TOUTES ses zones      (feed_scope = affiliate)
+    //   - membre d'une agence     → vide (déjà couvert par l'agence)
+    //   - interne                 → ses ventes (commercial assigné) (feed_scope = internal)
+    public function listForCrmuser(int $crmuserId, array $filters = []): array
+    {
+        if ($this->ownsAnyAgency($crmuserId)) {
+            return $this->tagScope($this->listForOwner($crmuserId, $filters), 'affiliate');
+        }
+        if ($this->teamAffiliate($crmuserId) > 0) {
+            return $this->emptyResult($filters);
+        }
+        return $this->tagScope($this->list(array_merge($filters, ['created_by' => $crmuserId])), 'internal');
+    }
+
+    // Relevé d'un propriétaire = l'union des devis de toutes les zones qu'il possède.
+    public function listForOwner(int $ownerCrmuserId, array $filters = []): array
+    {
+        $zones = array_values(array_unique(array_filter(array_map(
+            'intval',
+            array_column(
+                $this->db->fetchAll(
+                    "SELECT id_affiliate FROM iso_affiliates_agencies WHERE id_crmuser = " . (int) $ownerCrmuserId
+                ),
+                'id_affiliate'
+            ),
+            fn ($z) => $z > 0
+        ))));
+
+        return $zones ? $this->listByZones($zones, $filters) : $this->emptyResult($filters);
+    }
+
+    private function ownsAnyAgency(int $crmuserId): bool
+    {
+        return (int) ($this->db->fetchOne(
+            "SELECT COUNT(*) AS c FROM iso_affiliates_agencies WHERE id_crmuser = " . (int) $crmuserId
+        )['c'] ?? 0) > 0;
+    }
+
+    private function teamAffiliate(int $crmuserId): int
+    {
+        return (int) ($this->db->fetchOne(
+            "SELECT COALESCE(t.id_affiliate, 0) AS a
+             FROM iso_crmusers cu LEFT JOIN iso_teams t ON t.id_team = cu.id_team
+             WHERE cu.id_crmuser = " . (int) $crmuserId
+        )['a'] ?? 0);
+    }
+
+    /** @param array<int,array<string,mixed>> $result['data'] */
+    private function tagScope(array $result, string $scope): array
+    {
+        foreach ($result['data'] as &$est) {
+            $est['feed_scope'] = $scope;
+        }
+        unset($est);
+        return $result;
+    }
+
+    private function emptyResult(array $filters): array
+    {
+        $perPage = min(max((int) ($filters['per_page'] ?? 50), 1), 200);
+        return ['data' => [], 'total' => 0, 'page' => 1, 'pages' => 0, 'per_page' => $perPage];
+    }
+
+    // Comme listForAffiliate, mais sur un ENSEMBLE de zones (un propriétaire en
+    // possède souvent plusieurs). $zoneIds est non vide.
+    private function listByZones(array $zoneIds, array $filters = []): array
+    {
+        $perPage = min(max((int) ($filters['per_page'] ?? 50), 1), 200);
+        $page    = max((int) ($filters['page'] ?? 1), 1);
+        $offset  = ($page - 1) * $perPage;
+
+        $inZones = implode(',', array_map('intval', $zoneIds));
+
+        $scope = self::INSTALLED . " AND (proj.id_affiliate IN ({$inZones})
+                           OR t_creator.id_affiliate IN ({$inZones})
+                           OR t_self.id_affiliate IN ({$inZones}))";
+
+        $total = (int) ($this->db->fetchOne(
+            "SELECT COUNT(*) AS c
+             FROM iso_prestations e
+             LEFT JOIN iso_projects   proj      ON proj.id_project     = e.id_project
+             LEFT JOIN iso_crmusers   cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
+             LEFT JOIN iso_teams      t_creator ON t_creator.id_team   = cu_c.id_team
+             LEFT JOIN iso_crmusers   cu_self   ON cu_self.id_crmuser  = proj.id_crmuser
+             LEFT JOIN iso_teams      t_self    ON t_self.id_team      = cu_self.id_team
+             WHERE {$scope}"
+        )['c'] ?? 0);
+
+        $affiliationExpr = "CASE
+                 WHEN COALESCE(t_creator.id_affiliate, 0) = 0 THEN 'Groupe Verlaine'
+                 WHEN t_creator.id_affiliate IN ({$inZones}) THEN 'Mon agence'
+                 ELSE 'Autre agence'
+               END";
+
+        $commercialOriginExpr = "CASE
+                 WHEN COALESCE(t_self.id_affiliate, 0) = 0 THEN 'Groupe Verlaine'
+                 WHEN t_self.id_affiliate IN ({$inZones}) THEN 'Mon agence'
+                 ELSE 'Autre agence'
+               END";
+
+        $commercialCategoryExpr = "CASE
+                 WHEN COALESCE(t_self.is_big_account, 0) > 0 THEN 'grand_compte'
+                 WHEN COALESCE(t_self.id_affiliate, 0) > 0 THEN 'affilie'
+                 ELSE 'interne'
+               END";
+
+        $zoneTypeExpr = "CASE
+                 WHEN COALESCE(proj.id_affiliate, 0) = 0 THEN 'zone_libre'
+                 WHEN proj.id_affiliate IN ({$inZones}) AND t_self.id_affiliate IN ({$inZones}) THEN 'zone_exclusive'
+                 WHEN proj.id_affiliate IN ({$inZones}) THEN 'ma_zone_autre_affilie'
+                 ELSE 'zone_autre_affilie'
+               END";
+
+        $rows = $this->db->fetchAll(
+            "SELECT {$this->cols()},
+                    {$affiliationExpr} AS affiliation_lead,
+                    {$commercialOriginExpr} AS commercial_origin,
+                    {$commercialCategoryExpr} AS commercial_category,
+                    COALESCE(t_self.id_affiliate, 0) AS commercial_id_affiliate,
+                    proj.id_crmuser AS commercial_user_id,
+                    aff_com.name_agency AS commercial_affiliation_name,
+                    cu_self.first_name_user AS commercial_first_name,
+                    cu_self.last_name_user AS commercial_last_name,
+                    {$zoneTypeExpr} AS zone_type
+             FROM iso_prestations e
+             LEFT JOIN iso_projects              proj      ON proj.id_project     = e.id_project
+             LEFT JOIN iso_crmusers              cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
+             LEFT JOIN iso_teams                 t_creator ON t_creator.id_team   = cu_c.id_team
+             LEFT JOIN iso_crmusers              cu_self   ON cu_self.id_crmuser  = proj.id_crmuser
+             LEFT JOIN iso_teams                 t_self    ON t_self.id_team      = cu_self.id_team
+             LEFT JOIN iso_affiliates_agencies   aff_com   ON aff_com.id_affiliate = t_self.id_affiliate
+             WHERE {$scope}
+             ORDER BY e.date_create DESC LIMIT {$perPage} OFFSET {$offset}"
+        );
+
+        $estimates   = array_map([$this, 'serialize'], $rows);
+        $estimateIds = array_column($estimates, 'id');
+        $linesMap    = $this->fetchLinesMap($estimateIds);
+
+        foreach ($estimates as &$est) {
+            $est['lines'] = $linesMap[$est['id']] ?? [];
+            $est        += $this->iteAggregates($est['lines']);
+        }
+        unset($est);
+
+        return [
+            'data'     => $estimates,
+            'total'    => $total,
+            'page'     => $page,
+            'pages'    => (int) ceil($total / $perPage),
+            'per_page' => $perPage,
+        ];
+    }
+
     public function findById(int $id): ?array
     {
         $commercialCategoryExpr = "CASE
