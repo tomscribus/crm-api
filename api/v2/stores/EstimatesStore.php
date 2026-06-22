@@ -17,15 +17,15 @@ final class EstimatesStore
         $this->db = $db ?? LegacyDb::singleton();
     }
 
-    // TEMPORAIRE : plancher de bascule au 01/04/2026 — ne commissionne que les
-    // chantiers posés à partir de cette date, pour ne pas re-payer tout l'historique
-    // déjà réglé via le simulateur manuel. Date à revoir/figer avec le CTO.
+    // Chantiers posés (statut commande + statut pose), sans plancher de date.
+    // NB : le plancher « date_pose >= 2026-04-01 » (bascule, pour ne pas re-payer
+    // l'historique déjà réglé via le simulateur manuel) a été retiré. On garde la
+    // borne haute CURDATE() pour ne pas commissionner des poses datées dans le futur.
     private const INSTALLED = "e.id_project IN (
                                SELECT id_project FROM iso_projects
                                WHERE id_status_com IN (11, 23, 33)
                                  AND status_pose IN (2, 3, 9)
                              )
-                             AND e.date_pose >= '2026-04-01'
                              AND e.date_pose <= CURDATE()";
 
     public function list(array $filters = []): array
