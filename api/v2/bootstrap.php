@@ -81,6 +81,11 @@ if (!isset($_GET['_path']) || $_GET['_path'] === '') {
 $publicPaths = [
     '/', '/docs', '/explorer', '/openapi.json', '/health',
     '/postman.json', '/bruno.zip', '/n8n.json', '/errors.json',
+    // /identity fait sa PROPRE vérif (token d'app, aud whitelistée) → bypass de
+    // l'auth aud=identity, mais reste protégé par la signature JWKS.
+    '/identity',
+    // /jwks : proxy public des clés publiques de l'IdP (rien de sensible).
+    '/jwks',
 ];
 $isPublic    = in_array($_GET['_path'], $publicPaths, true);
 

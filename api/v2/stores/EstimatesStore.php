@@ -21,12 +21,38 @@ final class EstimatesStore
     // NB : le plancher « date_pose >= 2026-04-01 » (bascule, pour ne pas re-payer
     // l'historique déjà réglé via le simulateur manuel) a été retiré. On garde la
     // borne haute CURDATE() pour ne pas commissionner des poses datées dans le futur.
+    //
+    // Devis RÉEL uniquement : signé OU facturé. Le filtre projet (pose) ne suffit
+    // pas — un projet posé peut traîner des devis brouillons / versions remplacées
+    // (qui restent non signés ET non facturés) → ils seraient commissionnés à tort.
+    // « signé OU facturé » car `date_devis_signed` est mal rempli pour ~232 devis
+    // pourtant facturés ; et la facture arrive souvent APRÈS la pose (3379 devis
+    // signés pas encore facturés) → on ne peut exiger ni l'un ni l'autre seul.
+    // status_pose : 3 et 9 = pose réellement effectuée. Le 2 (pose planifiée mais
+    // pas faite) a été retiré — il laissait passer des dossiers non posés (ex. le
+    // projet-fantôme 365748 était à status_pose=2 ; les vrais à 3).
     private const INSTALLED = "e.id_project IN (
                                SELECT id_project FROM iso_projects
                                WHERE id_status_com IN (11, 23, 33)
-                                 AND status_pose IN (2, 3, 9)
+                                 AND status_pose IN (3, 9)
                              )
-                             AND e.date_pose <= CURDATE()";
+                             AND e.date_pose <= CURDATE()
+                             AND (
+                                  (e.date_devis_signed IS NOT NULL
+                                   AND e.date_devis_signed NOT IN ('0000-00-00', '0000-00-00 00:00:00'))
+                               OR (e.ref_fac IS NOT NULL AND e.ref_fac <> '')
+                             )
+                             /* Plancher anti-double-paiement (proxy en attendant un flag
+                                « déjà payé » côté CRM) : la commission n'est due qu'à partir
+                                de 2026. On retient la date du FAIT GÉNÉRATEUR réel — pose,
+                                sinon facture, sinon signature — car date_devis_signed est
+                                mal rempli (~232 devis). Les zéro-dates MySQL sont neutralisées
+                                (NULLIF) pour ne pas court-circuiter le COALESCE. */
+                             AND COALESCE(
+                                   NULLIF(NULLIF(e.date_pose,         '0000-00-00'), '0000-00-00 00:00:00'),
+                                   NULLIF(NULLIF(e.date_invoice,      '0000-00-00'), '0000-00-00 00:00:00'),
+                                   NULLIF(NULLIF(e.date_devis_signed, '0000-00-00'), '0000-00-00 00:00:00')
+                                 ) >= '2026-01-01'";
 
     public function list(array $filters = []): array
     {
@@ -609,6 +635,10 @@ final class EstimatesStore
             'e.date_invoice',
             'e.date_prev',
             'e.date_pose',
+            // Date de pose effective = celle du PROJET (où la pose est réellement saisie),
+            // le champ devis e.date_pose étant vide ~50% du temps. Repli sur le devis si le
+            // projet n'a rien. Sous-requête corrélée → indépendante des jointures.
+            "COALESCE(NULLIF(NULLIF((SELECT p.date_pose FROM iso_projects p WHERE p.id_project = e.id_project),'0000-00-00'),'0000-00-00 00:00:00'), NULLIF(NULLIF(e.date_pose,'0000-00-00'),'0000-00-00 00:00:00')) AS pose_effective",
             'e.global_ht',
             'e.global_ttc',
             'e.date_create',
@@ -630,7 +660,7 @@ final class EstimatesStore
             'signed'            => $this->isSigned($r['date_devis_signed']),
             'invoice_date'      => $this->date($r['date_invoice']),
             'scheduled_date'    => $this->date($r['date_prev']),
-            'installation_date' => $this->date($r['date_pose']),
+            'installation_date' => $this->date($r['pose_effective']),   // pose PROJET en priorité (devis en repli)
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
             'created_at'        => $r['date_create'] ?: null,

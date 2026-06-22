@@ -105,6 +105,22 @@ class IdpAuth
 
     public static function verifyToken(string $token): ?array
     {
+        return self::verifyTokenForAudiences($token, [self::AUDIENCE]);
+    }
+
+    /** Bearer brut (pour un endpoint qui fait sa PROPRE vérif d'audience). */
+    public static function bearerToken(): ?string
+    {
+        return self::extractBearer();
+    }
+
+    /**
+     * Vérifie un JWT IdP (signature JWKS + iss + exp) en acceptant une LISTE
+     * d'audiences. Sert à résoudre l'identité depuis un token d'app (ex.
+     * aud=fees.groupeverlaine.com), SANS élargir l'auth globale (aud=identity).
+     */
+    public static function verifyTokenForAudiences(string $token, array $allowedAuds): ?array
+    {
         try {
             $keys = JWK::parseKeySet(self::loadJwks());
             $payload = JWT::decode($token, $keys);
@@ -117,8 +133,8 @@ class IdpAuth
             }
             // `aud` peut etre une string ou un array de strings (RFC 7519).
             $aud = $arr['aud'] ?? null;
-            $audOk = $aud === self::AUDIENCE
-                || (is_array($aud) && in_array(self::AUDIENCE, $aud, true));
+            $audOk = (is_string($aud) && in_array($aud, $allowedAuds, true))
+                || (is_array($aud) && count(array_intersect($aud, $allowedAuds)) > 0);
             if (!$audOk) {
                 return null;
             }
@@ -128,7 +144,9 @@ class IdpAuth
         }
     }
 
-    private static function loadJwks(): array
+    // Public : sert de proxy JWKS (le Worker Cloudflare de fee-manager ne peut pas
+    // fetch id.groupeverlaine.com lui-même → il passe par le CRM). Caché 1h.
+    public static function loadJwks(): array
     {
         $cached = self::readCache();
         if ($cached !== null) {

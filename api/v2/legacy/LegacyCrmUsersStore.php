@@ -22,11 +22,14 @@ final class LegacyCrmUsersStore
      */
     public static function listWhere(object $caller, string $role): string
     {
-        if ($role === 'dpm') {
-            return 'id_profil = ' . LegacyVerlaineConst::ID_PROFIL_DPM_MAIRIE;
-        }
+        // Toujours exclure les comptes INACTIFs du référentiel commerciaux (sinon
+        // d'anciens commerciaux remontent dans la liste / la génération des relevés).
+        $clauses = ['is_inactive = 0'];
 
-        $clauses = [];
+        if ($role === 'dpm') {
+            $clauses[] = 'id_profil = ' . LegacyVerlaineConst::ID_PROFIL_DPM_MAIRIE;
+            return '(' . implode(') AND (', $clauses) . ')';
+        }
 
         if (!CrmUser::isAdmin($caller) && !CrmUser::isConfirm($caller)) {
             $clauses[] = 'id_team = ' . (int)$caller->id_team;
@@ -36,7 +39,6 @@ final class LegacyCrmUsersStore
                 . ' OR id_crmuser = ' . (int)$caller->id_crmuser;
         }
 
-        if (!$clauses) return '1=1';
         return '(' . implode(') AND (', $clauses) . ')';
     }
 

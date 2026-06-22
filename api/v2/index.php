@@ -6,6 +6,7 @@
 require_once __DIR__ . '/bootstrap.php';
 require_once __DIR__ . '/Router.php';
 require_once __DIR__ . '/controllers/MeApiController.php';
+require_once __DIR__ . '/controllers/IdentityApiController.php';
 require_once __DIR__ . '/controllers/ReferentialsApiController.php';
 require_once __DIR__ . '/controllers/ProjectsApiController.php';
 require_once __DIR__ . '/controllers/LegacyProjectsApiController.php';
@@ -42,7 +43,15 @@ $router->get('/n8n.json',     [DocsController::class, 'n8n']);
 $router->get('/errors.json',  [DocsController::class, 'errors']);
 $router->get('/health', function () { Response::send(200, ['ok' => true, 'service' => 'api', 'ts' => time()]); });
 
+// Proxy JWKS de l'IdP (public) : un Worker Cloudflare ne peut pas fetch
+// id.groupeverlaine.com lui-même, donc fee-manager récupère les clés via le CRM.
+$router->get('/jwks', function () {
+    try { Response::send(200, IdpAuth::loadJwks()); }
+    catch (\Throwable $e) { Response::send(502, ['error' => 'JWKS unavailable']); }
+});
+
 $router->get('/me', [MeApiController::class, 'show']);
+$router->get('/identity', [IdentityApiController::class, 'resolve']);
 
 $router->get(   '/me/api-tokens',     [ApiTokensController::class, 'index']);
 $router->post(  '/me/api-tokens',     [ApiTokensController::class, 'create']);
