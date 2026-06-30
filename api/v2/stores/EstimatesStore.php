@@ -243,34 +243,58 @@ final class EstimatesStore
     public function installedCrmusers(): array
     {
         $inst = self::INSTALLED;
-        // Ensemble des affiliés "touchés" par un devis installé — exactement le
-        // scope du feed affilié (zone du projet OU équipe du vendeur OU du créateur).
-        // Garantit que la liste est un SUR-ENSEMBLE des producteurs (aucun oubli).
-        $touchedAffiliates =
-            "SELECT proj.id_affiliate AS a
-             FROM iso_prestations e JOIN iso_projects proj ON proj.id_project = e.id_project
-             WHERE {$inst} AND proj.id_affiliate IS NOT NULL
-             UNION
-             SELECT t.id_affiliate AS a
-             FROM iso_prestations e
-             JOIN iso_projects proj ON proj.id_project = e.id_project
-             JOIN iso_crmusers cu   ON cu.id_crmuser   IN (proj.id_crmuser, proj.id_crmuser_creator)
-             JOIN iso_teams    t    ON t.id_team        = cu.id_team
-             WHERE {$inst} AND COALESCE(t.id_affiliate, 0) > 0";
 
-        $rows = $this->db->fetchAll(
-            // commerciaux assignés des devis installés (internes + membres)
-            "SELECT DISTINCT proj.id_crmuser AS id
+        // PERF : le filtre INSTALLED est lourd et non-sargable. On le matérialise UNE SEULE
+        // fois (au lieu des 3 scans de iso_prestations d'avant), puis on dérive tout le reste
+        // sur des ensembles déjà réduits. Logique inchangée : commerciaux assignés des devis
+        // installés + propriétaires d'agence des affiliés "touchés" (affilié du projet OU
+        // équipe du vendeur/créateur).
+        $installed = $this->db->fetchAll(
+            "SELECT DISTINCT proj.id_crmuser, proj.id_crmuser_creator, proj.id_affiliate
              FROM iso_prestations e
              JOIN iso_projects proj ON proj.id_project = e.id_project
-             WHERE {$inst} AND proj.id_crmuser IS NOT NULL
-             UNION
-             -- propriétaires des zones touchées par des devis installés
-             SELECT ag.id_crmuser AS id
-             FROM iso_affiliates_agencies ag
-             WHERE ag.id_affiliate IN ({$touchedAffiliates})"
+             WHERE {$inst}"
         );
-        return array_values(array_filter(array_map(fn ($r) => (int) $r['id'], $rows), fn ($i) => $i > 0));
+
+        $crmusers   = [];   // commerciaux assignés (résultat direct, dédup par clé)
+        $userIds    = [];   // assignés + créateurs (pour l'affilié via équipe)
+        $affiliates = [];   // affiliés directs des projets installés (touchés)
+        foreach ($installed as $r) {
+            $u  = (int) ($r['id_crmuser'] ?? 0);
+            $uc = (int) ($r['id_crmuser_creator'] ?? 0);
+            $af = (int) ($r['id_affiliate'] ?? 0);
+            if ($u  > 0) { $crmusers[$u] = true; $userIds[$u]  = true; }
+            if ($uc > 0) {                       $userIds[$uc] = true; }
+            if ($af > 0) { $affiliates[$af] = true; }
+        }
+
+        // Affiliés touchés via l'équipe du vendeur OU du créateur (sur le petit set d'users).
+        if ($userIds) {
+            $ids = implode(',', array_keys($userIds));
+            foreach ($this->db->fetchAll(
+                "SELECT DISTINCT t.id_affiliate AS a
+                 FROM iso_crmusers cu
+                 JOIN iso_teams    t ON t.id_team = cu.id_team
+                 WHERE cu.id_crmuser IN ({$ids}) AND COALESCE(t.id_affiliate, 0) > 0"
+            ) as $r) {
+                $affiliates[(int) $r['a']] = true;
+            }
+        }
+
+        // Propriétaires des agences possédant un affilié touché.
+        if ($affiliates) {
+            $aff = implode(',', array_keys($affiliates));
+            foreach ($this->db->fetchAll(
+                "SELECT ag.id_crmuser AS id
+                 FROM iso_affiliates_agencies ag
+                 WHERE ag.id_affiliate IN ({$aff})"
+            ) as $r) {
+                $id = (int) $r['id'];
+                if ($id > 0) { $crmusers[$id] = true; }
+            }
+        }
+
+        return array_keys($crmusers);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -490,6 +514,7 @@ final class EstimatesStore
             'ot.name_type_ope',
             'mat.name_material',
             'mat.brand_material',
+            'mat.cat_material',
             'mat.power_kw',
             'mat.thick',
         ]);
@@ -524,6 +549,8 @@ final class EstimatesStore
                 'operation_category'  => $operationCategories[$opTypeId] ?? null,
                 'material_name'       => (string) ($r['name_material'] ?? ''),
                 'material_brand'      => (string) ($r['brand_material'] ?? ''),
+                'material_category'   => (string) ($r['cat_material'] ?? ''),
+
                 'description'         => (string) ($r['desc_material'] ?? ''),
                 'quantity'            => (float)  $r['qty'],
                 'quantity_estimate'   => (float)  $r['qty_material'],
@@ -641,6 +668,8 @@ final class EstimatesStore
             "COALESCE(NULLIF(NULLIF((SELECT p.date_pose FROM iso_projects p WHERE p.id_project = e.id_project),'0000-00-00'),'0000-00-00 00:00:00'), NULLIF(NULLIF(e.date_pose,'0000-00-00'),'0000-00-00 00:00:00')) AS pose_effective",
             'e.global_ht',
             'e.global_ttc',
+            // Reste à charge = prix TTC − aides (prime CEE + MaPrimeRénov). Niveau devis.
+            "(e.global_ttc - COALESCE(e.global_contrib,0) - COALESCE(e.global_anah,0)) AS reste_a_charge",
             'e.date_create',
             'e.user_create',
         ]);
@@ -663,6 +692,7 @@ final class EstimatesStore
             'installation_date' => $this->date($r['pose_effective']),   // pose PROJET en priorité (devis en repli)
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
+            'reste_a_charge'    => (float)  $r['reste_a_charge'],
             'created_at'        => $r['date_create'] ?: null,
             'affiliation_lead'   => $r['affiliation_lead'] ?? null,
             'commercial_origin'  => $r['commercial_origin'] ?? null,
