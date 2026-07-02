@@ -44,15 +44,15 @@ final class EstimatesStore
                              )
                              /* Plancher anti-double-paiement (proxy en attendant un flag
                                 « déjà payé » côté CRM) : la commission n'est due qu'à partir
-                                de 2026. On retient la date du FAIT GÉNÉRATEUR réel — pose,
-                                sinon facture, sinon signature — car date_devis_signed est
-                                mal rempli (~232 devis). Les zéro-dates MySQL sont neutralisées
+                                du 1er juin 2026 (inclus). On retient la date du FAIT GÉNÉRATEUR
+                                réel — pose, sinon facture, sinon signature — car date_devis_signed
+                                est mal rempli (~232 devis). Les zéro-dates MySQL sont neutralisées
                                 (NULLIF) pour ne pas court-circuiter le COALESCE. */
                              AND COALESCE(
                                    NULLIF(NULLIF(e.date_pose,         '0000-00-00'), '0000-00-00 00:00:00'),
                                    NULLIF(NULLIF(e.date_invoice,      '0000-00-00'), '0000-00-00 00:00:00'),
                                    NULLIF(NULLIF(e.date_devis_signed, '0000-00-00'), '0000-00-00 00:00:00')
-                                 ) >= '2026-01-01'";
+                                 ) >= '2026-06-01'";
 
     public function list(array $filters = []): array
     {
@@ -670,6 +670,9 @@ final class EstimatesStore
             'e.global_ttc',
             // Reste à charge = prix TTC − aides (prime CEE + MaPrimeRénov). Niveau devis.
             "(e.global_ttc - COALESCE(e.global_contrib,0) - COALESCE(e.global_anah,0)) AS reste_a_charge",
+            // Montant de commission fixe imposé au niveau du PROJET (0 = non défini). Sert
+            // à un groupe de règles EXCLUSIF qui remplace la commission calculée.
+            "COALESCE(proj.fee_fixed_amount, 0) AS fee_fixed_amount",
             'e.date_create',
             'e.user_create',
         ]);
@@ -693,6 +696,7 @@ final class EstimatesStore
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
             'reste_a_charge'    => (float)  $r['reste_a_charge'],
+            'fee_fixed_amount'  => (float)  $r['fee_fixed_amount'],
             'created_at'        => $r['date_create'] ?: null,
             'affiliation_lead'   => $r['affiliation_lead'] ?? null,
             'commercial_origin'  => $r['commercial_origin'] ?? null,

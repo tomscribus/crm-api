@@ -12,6 +12,7 @@ require_once __DIR__ . '/controllers/ProjectsApiController.php';
 require_once __DIR__ . '/controllers/LegacyProjectsApiController.php';
 require_once __DIR__ . '/controllers/ProjectsBulkApiController.php';
 require_once __DIR__ . '/controllers/ProjectsDestructiveApiController.php';
+require_once __DIR__ . '/controllers/ProjectsFeeStatusApiController.php';
 require_once __DIR__ . '/controllers/ContactsApiController.php';
 require_once __DIR__ . '/controllers/CommentsApiController.php';
 require_once __DIR__ . '/controllers/ActivityApiController.php';
@@ -89,6 +90,9 @@ $router->get( '/projects/:id/comments', [CommentsApiController::class, 'index'])
 $router->post('/projects/:id/comments', [CommentsApiController::class, 'create']);
 
 $router->get( '/projects/:id/activity', [ActivityApiController::class, 'index']);
+
+// fee-manager pose fee_status=1 sur les projets d'un relevé au moment du paiement.
+$router->post('/projects/fee-status', [ProjectsFeeStatusApiController::class, 'markPaid']);
 
 $router->post('/projects/bulk/status-com',   [ProjectsBulkApiController::class, 'statusCom']);
 $router->post('/projects/bulk/assign',       [ProjectsBulkApiController::class, 'assign']);
