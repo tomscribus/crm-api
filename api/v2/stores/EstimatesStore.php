@@ -54,6 +54,14 @@ final class EstimatesStore
                                    NULLIF(NULLIF(e.date_devis_signed, '0000-00-00'), '0000-00-00 00:00:00')
                                  ) >= '2026-06-01'";
 
+    /** Toggle rollback : à false, aucune déduplication (comportement d'avant à l'identique).
+     *  À true, on exclut les doublons EXACTS d'un projet (même opération + même montant),
+     *  en gardant le meilleur devis. Voir supersededDuplicateIds(). */
+    private const DEDUP_DOUBLONS = true;
+
+    /** Cache par requête des ids « perdants » d'un doublon (calcul unique). @var int[]|null */
+    private ?array $dupLoserIds = null;
+
     public function list(array $filters = []): array
     {
         $where        = [self::INSTALLED];
@@ -70,6 +78,9 @@ final class EstimatesStore
             // pas le créateur du devis (e.user_create, souvent du back-office).
             // Sous-requête pour rester valable dans le COUNT (qui ne joint pas proj).
             $where[] = 'e.id_project IN (SELECT id_project FROM iso_projects WHERE id_crmuser = ' . $commercialId . ')';
+        }
+        if ($dedup = $this->dedupClause()) {
+            $where[] = $dedup;
         }
 
         $w       = implode(' AND ', $where);
@@ -156,6 +167,9 @@ final class EstimatesStore
                                OR t_creator.id_affiliate = {$affiliateId}
                                OR t_self.id_affiliate = {$affiliateId})"
             : self::INSTALLED;
+        if ($dedup = $this->dedupClause()) {
+            $affiliateScope .= " AND {$dedup}";
+        }
 
         $total = (int) ($this->db->fetchOne(
             "SELECT COUNT(*) AS c
@@ -240,6 +254,51 @@ final class EstimatesStore
     //   - internes (team sans affiliate) ayant ≥1 devis installé qui leur est assigné ;
     //   - propriétaires d'agence dont une zone possède ≥1 devis installé (par zone
     //     du projet OU par l'équipe du vendeur/créateur, comme le feed affilié).
+    /** IDs des devis « perdants » d'un doublon EXACT : même projet, même opération
+     *  (signature des tot_*_ttc) ET même montant (global_ttc). On garde le meilleur —
+     *  facture payée > facture non annulée > devis validé > plus petit id — et on exclut
+     *  les autres. Calculé UNE fois sur le set installé (même esprit perf que
+     *  installedCrmusers) : les « frères » sont donc installés par construction, et un
+     *  projet = un commercial, donc le calcul global reste valable dans toutes les vues.
+     *  Requiert MySQL 8 (ROW_NUMBER). @return int[] */
+    private function supersededDuplicateIds(): array
+    {
+        if ($this->dupLoserIds !== null) {
+            return $this->dupLoserIds;
+        }
+        $inst = self::INSTALLED;
+        $rows = $this->db->fetchAll(
+            "SELECT id_prestation FROM (
+               SELECT e.id_prestation,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY e.id_project, e.global_ttc,
+                                     (e.tot_pac_ttc <> 0), (e.tot_pv_ttc <> 0), (e.tot_ite_ttc <> 0),
+                                     (e.tot_iso_ttc <> 0), (e.tot_bt_ttc <> 0), (e.tot_bs_ttc <> 0)
+                        ORDER BY IF(e.invoice_status_pennylane = 'paid', 3,
+                                 IF(e.ref_fac IS NOT NULL AND e.ref_fac <> ''
+                                    AND (e.invoice_status_pennylane IS NULL
+                                         OR e.invoice_status_pennylane <> 'cancelled'), 2,
+                                 IF(e.valid_devis = 1, 1, 0))) DESC,
+                                 e.id_prestation ASC
+                      ) AS rn
+               FROM iso_prestations e
+               WHERE {$inst}
+             ) d
+             WHERE d.rn > 1"
+        );
+        return $this->dupLoserIds = array_map(static fn ($r) => (int) $r['id_prestation'], $rows);
+    }
+
+    /** Fragment WHERE excluant les doublons superseded (chaîne vide si aucun / désactivé). */
+    private function dedupClause(): string
+    {
+        if (!self::DEDUP_DOUBLONS) {
+            return '';
+        }
+        $ids = $this->supersededDuplicateIds();
+        return $ids ? 'e.id_prestation NOT IN (' . implode(',', $ids) . ')' : '';
+    }
+
     public function installedCrmusers(): array
     {
         $inst = self::INSTALLED;
@@ -376,6 +435,9 @@ final class EstimatesStore
         $scope = self::INSTALLED . " AND (proj.id_affiliate IN ({$inZones})
                            OR t_creator.id_affiliate IN ({$inZones})
                            OR t_self.id_affiliate IN ({$inZones}))";
+        if ($dedup = $this->dedupClause()) {
+            $scope .= " AND {$dedup}";
+        }
 
         $total = (int) ($this->db->fetchOne(
             "SELECT COUNT(*) AS c
