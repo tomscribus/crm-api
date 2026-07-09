@@ -144,7 +144,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->iteAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines']);
         }
 
         return [
@@ -237,7 +237,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->iteAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines']);
         }
 
         return [
@@ -254,13 +254,18 @@ final class EstimatesStore
     //   - internes (team sans affiliate) ayant ≥1 devis installé qui leur est assigné ;
     //   - propriétaires d'agence dont une zone possède ≥1 devis installé (par zone
     //     du projet OU par l'équipe du vendeur/créateur, comme le feed affilié).
-    /** IDs des devis « perdants » d'un doublon EXACT : même projet, même opération
-     *  (signature des tot_*_ttc) ET même montant (global_ttc). On garde le meilleur —
-     *  facture payée > facture non annulée > devis validé > plus petit id — et on exclut
-     *  les autres. Calculé UNE fois sur le set installé (même esprit perf que
-     *  installedCrmusers) : les « frères » sont donc installés par construction, et un
-     *  projet = un commercial, donc le calcul global reste valable dans toutes les vues.
-     *  Requiert MySQL 8 (ROW_NUMBER). @return int[] */
+    /** IDs des devis « perdants » d'un doublon, calculés UNE fois sur le set installé
+     *  (CTE `inst` ; même esprit perf que installedCrmusers ; frères installés par
+     *  construction ; 1 projet = 1 commercial → calcul global valable partout).
+     *  Deux couches (union) :
+     *   - A : doublon EXACT (même projet + op + montant) → garde le meilleur
+     *         (facture payée > facturée non annulée > devis validé > plus petit id).
+     *         Nécessaire pour deux devis identiques tous deux validés.
+     *   - B : devis NON validé (valid_devis=0) alors qu'un frère VALIDÉ (valid_devis=1)
+     *         existe dans le même (projet, op) → version superseded, même à montant
+     *         différent (ex. PAC 9001 vs 10000 « deux factures »). Épargne les avenants
+     *         (deux devis validés distincts restent tous les deux).
+     *  Requiert MariaDB 10.2+ / MySQL 8 (CTE + window). @return int[] */
     private function supersededDuplicateIds(): array
     {
         if ($this->dupLoserIds !== null) {
@@ -268,23 +273,38 @@ final class EstimatesStore
         }
         $inst = self::INSTALLED;
         $rows = $this->db->fetchAll(
-            "SELECT id_prestation FROM (
-               SELECT e.id_prestation,
-                      ROW_NUMBER() OVER (
-                        PARTITION BY e.id_project, e.global_ttc,
-                                     (e.tot_pac_ttc <> 0), (e.tot_pv_ttc <> 0), (e.tot_ite_ttc <> 0),
-                                     (e.tot_iso_ttc <> 0), (e.tot_bt_ttc <> 0), (e.tot_bs_ttc <> 0)
-                        ORDER BY IF(e.invoice_status_pennylane = 'paid', 3,
-                                 IF(e.ref_fac IS NOT NULL AND e.ref_fac <> ''
-                                    AND (e.invoice_status_pennylane IS NULL
-                                         OR e.invoice_status_pennylane <> 'cancelled'), 2,
-                                 IF(e.valid_devis = 1, 1, 0))) DESC,
-                                 e.id_prestation ASC
-                      ) AS rn
+            "WITH inst AS (
+               SELECT e.id_prestation, e.id_project, e.global_ttc, e.valid_devis,
+                      e.invoice_status_pennylane, e.ref_fac,
+                      (e.tot_pac_ttc <> 0) AS is_pac, (e.tot_pv_ttc <> 0) AS is_pv,
+                      (e.tot_ite_ttc <> 0) AS is_ite, (e.tot_iso_ttc <> 0) AS is_iso,
+                      (e.tot_bt_ttc  <> 0) AS is_bt,  (e.tot_bs_ttc  <> 0) AS is_bs
                FROM iso_prestations e
                WHERE {$inst}
-             ) d
-             WHERE d.rn > 1"
+             )
+             SELECT id_prestation FROM (
+               SELECT id_prestation,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY id_project, global_ttc, is_pac, is_pv, is_ite, is_iso, is_bt, is_bs
+                        ORDER BY IF(invoice_status_pennylane = 'paid', 3,
+                                 IF(ref_fac IS NOT NULL AND ref_fac <> ''
+                                    AND (invoice_status_pennylane IS NULL
+                                         OR invoice_status_pennylane <> 'cancelled'), 2,
+                                 IF(valid_devis = 1, 1, 0))) DESC,
+                                 id_prestation ASC
+                      ) AS rn
+               FROM inst
+             ) a
+             WHERE a.rn > 1
+             UNION
+             SELECT i.id_prestation FROM inst i
+             WHERE i.valid_devis = 0
+               AND EXISTS (SELECT 1 FROM inst s
+                           WHERE s.id_project = i.id_project
+                             AND s.id_prestation <> i.id_prestation
+                             AND s.valid_devis = 1
+                             AND s.is_pac = i.is_pac AND s.is_pv  = i.is_pv  AND s.is_ite = i.is_ite
+                             AND s.is_iso = i.is_iso AND s.is_bt  = i.is_bt  AND s.is_bs  = i.is_bs)"
         );
         return $this->dupLoserIds = array_map(static fn ($r) => (int) $r['id_prestation'], $rows);
     }
@@ -503,7 +523,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->iteAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines']);
         }
         unset($est);
 
@@ -553,7 +573,7 @@ final class EstimatesStore
         $est          = $this->serialize($row);
         $linesMap     = $this->fetchLinesMap([$id]);
         $est['lines'] = $linesMap[$id] ?? [];
-        $est         += $this->iteAggregates($est['lines']);
+        $est         += $this->lineAggregates($est['lines']);
         return $est;
     }
 
@@ -579,6 +599,9 @@ final class EstimatesStore
             'mat.cat_material',
             'mat.power_kw',
             'mat.thick',
+            'mat.price_material',
+            'mat.price_pose',
+            'mat.price_deee',
         ]);
 
         $rows = $this->db->fetchAll(
@@ -596,7 +619,7 @@ final class EstimatesStore
             4  => 'ITE',
             1  => 'ITI',   2  => 'ITI',   3  => 'ITI',  22 => 'ITI',
             10 => 'VMC',   20 => 'VMC',
-            8  => 'BALLON',
+            8  => 'PAC',      // ballon (thermodynamique) rattaché à PAC
             11 => 'POELE',
             17 => 'BORNE',
         ];
@@ -622,6 +645,9 @@ final class EstimatesStore
                 'total_ttc'           => (float)  $r['ttc'],
                 'power_kwc'          => (float) ($r['power_kw'] ?? 0),
                 'thickness_mm'       => (float) ($r['thick'] ?? 0),
+                'price_material'     => (float) ($r['price_material'] ?? 0),
+                'price_pose'         => (float) ($r['price_pose'] ?? 0),
+                'price_deee'         => (float) ($r['price_deee'] ?? 0),
             ];
         }
         return $map;
@@ -708,6 +734,35 @@ final class EstimatesStore
             'ite_prix_ttc_m2'  => round($coreTtc / $surface, 2),
             'ite_epaisseur_mm' => $thickness,
         ] + $crepi;
+    }
+
+    /**
+     * Remise COMMERCIALE du devis = somme des lignes de remise (ttc < 0) qui n'ont AUCUN
+     * matériel catalogue de remise (price_material / price_pose / price_deee tous à 0).
+     * Une remise VERLAINE (Consuel, F&F « AGENCE UNIQUEMENT »…) a un matériel dédié avec
+     * price_material ≠ 0 — MÊME si le commercial en fait varier le montant (F&F saisi à
+     * -2000 alors que son catalogue vaut -500) → toujours exclue. Une remise commerciale
+     * est une ligne libre sans matériel (tous les prix à 0) → comptée.
+     * Cf. la règle PV « Malus remise commerciale (-200) » côté moteur.
+     */
+    private function remiseCommerciale(array $lines): float
+    {
+        $total = 0.0;
+        foreach ($lines as $l) {
+            $ttc = (float) ($l['total_ttc'] ?? 0);
+            if ($ttc >= 0) continue;
+            $hasCatalog = abs((float) ($l['price_material'] ?? 0)) >= 0.01
+                       || abs((float) ($l['price_pose']     ?? 0)) >= 0.01
+                       || abs((float) ($l['price_deee']     ?? 0)) >= 0.01;
+            if (!$hasCatalog) $total += $ttc;   // ligne sans matériel catalogue = remise commerciale
+        }
+        return -$total;   // positif = montant de la remise commerciale
+    }
+
+    /** Agrégats dérivés des lignes, fusionnés dans le devis (ITE + remise commerciale). */
+    private function lineAggregates(array $lines): array
+    {
+        return $this->iteAggregates($lines) + ['remise_commerciale' => $this->remiseCommerciale($lines)];
     }
 
     private function cols(): string
