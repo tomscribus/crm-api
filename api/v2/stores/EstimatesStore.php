@@ -35,24 +35,19 @@ final class EstimatesStore
                                SELECT id_project FROM iso_projects
                                WHERE id_status_com IN (11, 23, 33)
                                  AND status_pose IN (3, 9)
+                                 /* Anti-double-paiement : on exclut les projets dont la commission
+                                    est DÉJÀ PAYÉE. fee_status='paid' est posé par le mark-paid de
+                                    fee-manager (POST /projects/fee-status), et doit être BACKFILLÉ
+                                    pour tout l'historique déjà payé par l'ancien système. Remplace
+                                    l'ancien plancher de date (>= 2026-06-01). */
+                                 AND (fee_status IS NULL OR fee_status <> 'paid')
                              )
                              AND e.date_pose <= CURDATE()
                              AND (
                                   (e.date_devis_signed IS NOT NULL
                                    AND e.date_devis_signed NOT IN ('0000-00-00', '0000-00-00 00:00:00'))
                                OR (e.ref_fac IS NOT NULL AND e.ref_fac <> '')
-                             )
-                             /* Plancher anti-double-paiement (proxy en attendant un flag
-                                « déjà payé » côté CRM) : la commission n'est due qu'à partir
-                                du 1er juin 2026 (inclus). On retient la date du FAIT GÉNÉRATEUR
-                                réel — pose, sinon facture, sinon signature — car date_devis_signed
-                                est mal rempli (~232 devis). Les zéro-dates MySQL sont neutralisées
-                                (NULLIF) pour ne pas court-circuiter le COALESCE. */
-                             AND COALESCE(
-                                   NULLIF(NULLIF(e.date_pose,         '0000-00-00'), '0000-00-00 00:00:00'),
-                                   NULLIF(NULLIF(e.date_invoice,      '0000-00-00'), '0000-00-00 00:00:00'),
-                                   NULLIF(NULLIF(e.date_devis_signed, '0000-00-00'), '0000-00-00 00:00:00')
-                                 ) >= '2026-06-01'";
+                             )";
 
     /** Toggle rollback : à false, aucune déduplication (comportement d'avant à l'identique).
      *  À true, on exclut les doublons EXACTS d'un projet (même opération + même montant),
