@@ -35,14 +35,14 @@ final class EstimatesStore
                                SELECT id_project FROM iso_projects
                                WHERE id_status_com IN (11, 23, 33)
                                  AND status_pose IN (3, 9)
-                                 /* Anti-double-paiement : on exclut les projets dont la commission
-                                    est DÉJÀ PAYÉE. fee_status='paid' est posé par le mark-paid de
-                                    fee-manager (POST /projects/fee-status), et doit être BACKFILLÉ
-                                    pour tout l'historique déjà payé par l'ancien système. Remplace
-                                    l'ancien plancher de date (>= 2026-06-01). */
+                                 /* Anti-double-paiement : commission déjà payée exclue
+                                    (fee_status='paid' posé par le mark-paid de fee-manager). */
                                  AND (fee_status IS NULL OR fee_status <> 'paid')
+                                 /* Pose = date du PROJET (fait foi ; le devis n'est qu'indicatif).
+                                    Poses nulles et futures exclues (dossier pas encore posé). */
+                                 AND date_pose NOT IN ('0000-00-00', '0000-00-00 00:00:00')
+                                 AND date_pose <= CURDATE()
                              )
-                             AND e.date_pose <= CURDATE()
                              AND (
                                   (e.date_devis_signed IS NOT NULL
                                    AND e.date_devis_signed NOT IN ('0000-00-00', '0000-00-00 00:00:00'))
@@ -122,7 +122,8 @@ final class EstimatesStore
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_self.first_name_user AS commercial_first_name,
                     cu_self.last_name_user AS commercial_last_name,
-                    {$zoneTypeExpr} AS zone_type
+                    {$zoneTypeExpr} AS zone_type,
+                    (CASE WHEN proj.id_crmuser_creator = proj.id_crmuser THEN 1 ELSE 0 END) AS lead_is_self
              FROM iso_prestations e
              LEFT JOIN iso_projects              proj    ON proj.id_project   = e.id_project
              LEFT JOIN iso_crmusers              cu_c    ON cu_c.id_crmuser   = proj.id_crmuser_creator
@@ -214,7 +215,8 @@ final class EstimatesStore
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_self.first_name_user AS commercial_first_name,
                     cu_self.last_name_user AS commercial_last_name,
-                    {$zoneTypeExpr} AS zone_type
+                    {$zoneTypeExpr} AS zone_type,
+                    (CASE WHEN proj.id_crmuser_creator = proj.id_crmuser THEN 1 ELSE 0 END) AS lead_is_self
              FROM iso_prestations e
              LEFT JOIN iso_projects              proj      ON proj.id_project     = e.id_project
              LEFT JOIN iso_crmusers              cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
@@ -500,7 +502,8 @@ final class EstimatesStore
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_self.first_name_user AS commercial_first_name,
                     cu_self.last_name_user AS commercial_last_name,
-                    {$zoneTypeExpr} AS zone_type
+                    {$zoneTypeExpr} AS zone_type,
+                    (CASE WHEN proj.id_crmuser_creator = proj.id_crmuser THEN 1 ELSE 0 END) AS lead_is_self
              FROM iso_prestations e
              LEFT JOIN iso_projects              proj      ON proj.id_project     = e.id_project
              LEFT JOIN iso_crmusers              cu_c      ON cu_c.id_crmuser     = proj.id_crmuser_creator
@@ -554,7 +557,8 @@ final class EstimatesStore
                     aff_com.name_agency AS commercial_affiliation_name,
                     cu_com.first_name_user AS commercial_first_name,
                     cu_com.last_name_user AS commercial_last_name,
-                    {$zoneTypeExpr} AS zone_type
+                    {$zoneTypeExpr} AS zone_type,
+                    (CASE WHEN proj.id_crmuser_creator = proj.id_crmuser THEN 1 ELSE 0 END) AS lead_is_self
              FROM iso_prestations e
              LEFT JOIN iso_projects            proj    ON proj.id_project     = e.id_project
              LEFT JOIN iso_crmusers            cu_com  ON cu_com.id_crmuser   = proj.id_crmuser
@@ -785,6 +789,17 @@ final class EstimatesStore
             // Montant de commission fixe imposé au niveau du PROJET (0 = non défini). Sert
             // à un groupe de règles EXCLUSIF qui remplace la commission calculée.
             "COALESCE(proj.fee_fixed_amount, 0) AS fee_fixed_amount",
+            // ── Éligibilité ITE (spéc clôture mensuelle) : accord mairie + acompte ──
+            // Accord mairie = statut terminal du dossier mairie (2 « Accord mairie »,
+            // 13 « … avec prescription »). date_dpm = date de l'accord (statut terminal → stable).
+            'proj.status_dpm',
+            'proj.date_dpm',
+            // Acompte via le STATUT DE PAIEMENT courant (colonne directe iso_projects, indexée).
+            // NB : le log d'activité donnerait la date d'acompte EXACTE même après passage au solde,
+            // mais un REGEXP sur iso_crmaction par devis fait un full scan (~13 s/feed) → écarté.
+            // date_paiement = paiement courant (peut être la date du SOLDE, pas de l'acompte).
+            'proj.status_paiement',
+            'proj.date_paiement',
             'e.date_create',
             'e.user_create',
         ]);
@@ -805,6 +820,15 @@ final class EstimatesStore
             'invoice_date'      => $this->date($r['date_invoice']),
             'scheduled_date'    => $this->date($r['date_prev']),
             'installation_date' => $this->date($r['pose_effective']),   // pose PROJET en priorité (devis en repli)
+            // ── Éligibilité ITE (accord mairie + acompte) — voir spéc clôture mensuelle ──
+            'permit_status'     => (int) ($r['status_dpm'] ?? 0),
+            'permit_date'       => $this->date($r['date_dpm'] ?? null),          // date de l'accord mairie (statut terminal)
+            'accord_mairie'     => in_array((int) ($r['status_dpm'] ?? 0), [2, 13], true),
+            'payment_status'    => (int) ($r['status_paiement'] ?? 0),
+            'payment_date'      => $this->date($r['date_paiement'] ?? null),     // paiement COURANT (peut être le solde)
+            // Acompte encaissé = statut d'acompte OU au-delà (solde/instal impliquent l'acompte).
+            'acompte_paye'      => in_array((int) ($r['status_paiement'] ?? 0), [3,7,10,11,12,17,18,19,20,21,22,23,24,25,26], true),
+            'acompte_date'      => $this->date($r['date_paiement'] ?? null),     // approx (date paiement courant)
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
             'reste_a_charge'    => (float)  $r['reste_a_charge'],
@@ -821,6 +845,8 @@ final class EstimatesStore
                 'affiliation'  => $idAffiliate > 0 ? ($r['commercial_affiliation_name'] ?? null) : null,
             ],
             'zone_type'         => $r['zone_type'] ?? null,
+            // Le commercial ASSIGNÉ est-il aussi le CRÉATEUR du lead ? (bonus « lead perso »)
+            'lead_is_self'      => (bool) ($r['lead_is_self'] ?? 0),
         ];
     }
 

@@ -61,6 +61,7 @@ $router->delete('/me/api-tokens/:id', [ApiTokensController::class, 'delete']);
 $router->get('/ref/status-com',     [ReferentialsApiController::class, 'statusCom']);
 $router->get('/ref/types-dossier',  [ReferentialsApiController::class, 'typesDossier']);
 $router->get('/ref/crmusers',       [ReferentialsApiController::class, 'crmusers']);
+$router->get('/ref/managers',       [ReferentialsApiController::class, 'managers']);
 $router->get('/ref/teams',          [ReferentialsApiController::class, 'teams']);
 $router->get('/ref/master-ultimate',[ReferentialsApiController::class, 'masterUltimate']);
 $router->get('/ref/campains',       [ReferentialsApiController::class, 'campains']);

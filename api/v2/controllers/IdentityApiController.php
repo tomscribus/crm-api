@@ -61,6 +61,21 @@ class IdentityApiController
             ? $claims['roles']
             : (is_array($props['roles'] ?? null) ? $props['roles'] : []);
 
+        // Périmètre manager : les crmusers gérés par CE porteur (iso_crmusers_managers).
+        // Auto-scopé (id_manager = le porteur résolu) → fee-manager s'en sert pour canManage.
+        // Best-effort : jamais casser /identity si la table n'existe pas.
+        $mid = (int) $row['id_crmuser'];
+        $managed = [];
+        try {
+            $managed = array_values(array_filter(array_map('intval', array_column(
+                LegacyDb::singleton()->fetchAll(
+                    "SELECT id_crmuser FROM iso_crmusers_managers WHERE id_manager = {$mid}"
+                ), 'id_crmuser'
+            ))));
+        } catch (\Throwable $e) {
+            $managed = [];
+        }
+
         Response::ok(['data' => [
             'id_crmuser'         => (int) $row['id_crmuser'],
             'user_name'          => (string) $row['user_name'],
@@ -68,6 +83,7 @@ class IdentityApiController
             'id_affiliate'       => (int) $row['id_affiliate'],
             'owned_affiliate_id' => (int) $row['owned_affiliate'],
             'roles'              => array_values(array_filter((array) $roles, 'is_string')),
+            'managed_crmusers'   => $managed,
         ]]);
     }
 }

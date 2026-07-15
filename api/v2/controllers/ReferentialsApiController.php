@@ -107,6 +107,36 @@ class ReferentialsApiController
     }
 
     /**
+     * GET /api/v2/ref/managers
+     * Liste des MANAGERS (team leaders) + leur périmètre (crmusers gérés), pour la bannière
+     * d'impersonation de fee-manager. Colonnes de iso_crmusers_managers : id_manager, id_crmuser.
+     * @return void
+     */
+    public static function managers(): void
+    {
+        $out = [];
+        try {
+            foreach (LegacyDb::singleton()->fetchAll(
+                "SELECT m.id_manager AS id_crmuser, cu.user_name,
+                        GROUP_CONCAT(m.id_crmuser) AS managed
+                 FROM iso_crmusers_managers m
+                 JOIN iso_crmusers cu ON cu.id_crmuser = m.id_manager AND cu.is_inactive = 0
+                 GROUP BY m.id_manager, cu.user_name"
+            ) as $r) {
+                $managed = array_values(array_filter(array_map('intval', explode(',', (string)($r['managed'] ?? '')))));
+                $out[] = [
+                    'id_crmuser'       => (int)$r['id_crmuser'],
+                    'user_name'        => (string)$r['user_name'],
+                    'managed_crmusers' => $managed,
+                ];
+            }
+        } catch (\Throwable $e) {
+            $out = [];   // best-effort : jamais casser la bannière si la table/colonnes diffèrent
+        }
+        Response::ok(['data' => $out]);
+    }
+
+    /**
      * GET /api/v2/ref/status/:family
      * family ∈ cee|mpr|pose|mairie|consuel|enedis|paiement|financement|conformite|controle|conf|prev
      */
