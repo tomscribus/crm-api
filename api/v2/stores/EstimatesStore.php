@@ -31,28 +31,63 @@ final class EstimatesStore
     // status_pose : 3 et 9 = pose réellement effectuée. Le 2 (pose planifiée mais
     // pas faite) a été retiré — il laissait passer des dossiers non posés (ex. le
     // projet-fantôme 365748 était à status_pose=2 ; les vrais à 3).
+    /* Éligibilité au commissionnement, STRICTEMENT PAR ACTIVITÉ :
+         – ITE (devis avec >= 1 ligne id_type_ope=4) : accord mairie (status_dpm 2/13)
+           ET acompte encaissé (iso_suivi_dossier id_type=11, statuts d'acompte). JAMAIS la pose.
+         – PAC/PV/… (devis sans ligne ITE) : pose du PROJET (date projet). JAMAIS la mairie.
+       PERF : forme CORRÉLÉE (EXISTS), sargable grâce aux index dédiés :
+         iso_prestations_materials(id_type_ope, id_prestation)  [couvrant, op4 index-only]
+         iso_projects(status_dpm)                               [accord mairie]
+         iso_suivi_dossier(id_type, status_dossier)             [acompte]
+         iso_projects(status_pose) + iso_projects(id_affiliate) [déjà présents]
+       Vérifié par EXPLAIN : tous les sous-EXISTS en ref/range indexés, zéro full scan.
+       (On évite la table dérivée `IN (… UNION …)` qui se faisait fusionner en dependent
+       subquery côté API → lente.) fee_status='paid' exclu (anti-double-paiement).
+       iso_suivi_dossier est append-only → la date d'acompte survit au passage au solde. */
     private const INSTALLED = "e.id_project IN (
                                SELECT id_project FROM iso_projects
                                WHERE id_status_com IN (11, 23, 33)
-                                 AND status_pose IN (3, 9)
-                                 /* Anti-double-paiement : commission déjà payée exclue
-                                    (fee_status='paid' posé par le mark-paid de fee-manager). */
                                  AND (fee_status IS NULL OR fee_status <> 'paid')
-                                 /* Pose = date du PROJET (fait foi ; le devis n'est qu'indicatif).
-                                    Poses nulles et futures exclues (dossier pas encore posé). */
-                                 AND date_pose NOT IN ('0000-00-00', '0000-00-00 00:00:00')
-                                 AND date_pose <= CURDATE()
                              )
                              AND (
                                   (e.date_devis_signed IS NOT NULL
                                    AND e.date_devis_signed NOT IN ('0000-00-00', '0000-00-00 00:00:00'))
                                OR (e.ref_fac IS NOT NULL AND e.ref_fac <> '')
+                             )
+                             AND (
+                                  (
+                                    EXISTS (SELECT 1 FROM iso_prestations_materials m
+                                             WHERE m.id_prestation = e.id_prestation AND m.id_type_ope = 4)
+                                    AND EXISTS (SELECT 1 FROM iso_projects p
+                                                 WHERE p.id_project = e.id_project AND p.status_dpm IN (2, 13))
+                                    AND EXISTS (SELECT 1 FROM iso_suivi_dossier sd
+                                                 WHERE sd.id_project = e.id_project AND sd.id_type = 11
+                                                   AND sd.status_dossier IN (7,10,18,19,25,26)
+                                                   AND sd.date_dossier <= CURDATE())
+                                  )
+                                  OR
+                                  (
+                                    NOT EXISTS (SELECT 1 FROM iso_prestations_materials m
+                                                 WHERE m.id_prestation = e.id_prestation AND m.id_type_ope = 4)
+                                    AND EXISTS (SELECT 1 FROM iso_projects p
+                                                 WHERE p.id_project = e.id_project
+                                                   AND p.status_pose IN (3, 9)
+                                                   AND p.date_pose NOT IN ('0000-00-00', '0000-00-00 00:00:00')
+                                                   AND p.date_pose <= CURDATE())
+                                  )
                              )";
 
     /** Toggle rollback : à false, aucune déduplication (comportement d'avant à l'identique).
      *  À true, on exclut les doublons EXACTS d'un projet (même opération + même montant),
      *  en gardant le meilleur devis. Voir supersededDuplicateIds(). */
     private const DEDUP_DOUBLONS = true;
+
+    /** Plancher COMMISSION du prix/m² TTC des matériaux d'isolation (lignes à marque) pour la
+     *  grille ITE. Règle métier : l'isolant ne compte jamais sous 30 €/m² dans le calcul de la
+     *  commission, même si le devis CLIENT l'affiche moins cher. N'affecte QUE ite_prix_ttc_m2,
+     *  pas le prix client. Vérifié : seules les lignes d'isolation (HIRSCH/POLYPROD) portent une
+     *  marque → aucun faux positif (accessoires/MO/crépi/remise sont sans marque). */
+    private const ITE_FLOOR_PU_TTC = 30.0;
 
     /** Cache par requête des ids « perdants » d'un doublon (calcul unique). @var int[]|null */
     private ?array $dupLoserIds = null;
@@ -724,7 +759,15 @@ final class EstimatesStore
             $hasBrand = ($l['material_brand'] ?? '') !== '';
             $q        = (string) (float) ($l['quantity_estimate'] ?? 0);
             if ($hasBrand || isset($included[$q])) {
-                $coreTtc += (float) ($l['total_ttc'] ?? 0);
+                if ($hasBrand) {
+                    // Ligne d'isolation (à marque) : on PLANCHE son prix/m² à ITE_FLOOR_PU_TTC
+                    // pour la commission (le prix client reste celui du devis). max(pu, 30) × qty
+                    // au lieu du total_ttc → un isolant sous-facturé ne fait pas chuter la grille.
+                    $coreTtc += max((float) ($l['unit_price_ttc'] ?? 0), self::ITE_FLOOR_PU_TTC)
+                              * (float) ($l['quantity_estimate'] ?? 0);
+                } else {
+                    $coreTtc += (float) ($l['total_ttc'] ?? 0);
+                }
             }
         }
 
@@ -786,6 +829,9 @@ final class EstimatesStore
             'e.global_ttc',
             // Reste à charge = prix TTC − aides (prime CEE + MaPrimeRénov). Niveau devis.
             "(e.global_ttc - COALESCE(e.global_contrib,0) - COALESCE(e.global_anah,0)) AS reste_a_charge",
+            // Flag CRM (créé 17/09/2026) : PAC à 1 euro (1 oui / 0 non / NULL non renseigné). Source
+            // FIABLE (saisie au devis), remplace l'ancienne heuristique reste_a_charge=1.
+            'e.is_pac_1euro',
             // Montant de commission fixe imposé au niveau du PROJET (0 = non défini). Sert
             // à un groupe de règles EXCLUSIF qui remplace la commission calculée.
             "COALESCE(proj.fee_fixed_amount, 0) AS fee_fixed_amount",
@@ -794,12 +840,28 @@ final class EstimatesStore
             // 13 « … avec prescription »). date_dpm = date de l'accord (statut terminal → stable).
             'proj.status_dpm',
             'proj.date_dpm',
-            // Acompte via le STATUT DE PAIEMENT courant (colonne directe iso_projects, indexée).
-            // NB : le log d'activité donnerait la date d'acompte EXACTE même après passage au solde,
-            // mais un REGEXP sur iso_crmaction par devis fait un full scan (~13 s/feed) → écarté.
-            // date_paiement = paiement courant (peut être la date du SOLDE, pas de l'acompte).
             'proj.status_paiement',
-            'proj.date_paiement',
+            'proj.date_paiement',   // paiement COURANT (référence ; écrasé au solde)
+            // Date du 1er ACOMPTE encaissé, depuis l'historique de suivi iso_suivi_dossier :
+            // id_type=11 (paiement), statuts d'acompte 7/10/18/19/25/26 → MIN(date_dossier) = date réelle.
+            // Table INDEXÉE sur id_project (EXPLAIN: ref, ~13 lignes/projet) → rapide, et append-only
+            // donc la date SURVIT au passage au solde (contrairement à proj.date_paiement).
+            // NULLIF(...,'0000-00-00') : la ligne « Acompte reçu » (statut 10) est souvent saisie SANS
+            // date (0000-00-00), la vraie date arrivant sur la ligne « Acompte payé par chèque/virement »
+            // (18/19). Sans le NULLIF, MIN attraperait la ligne vide (0000 = plus petite valeur) au lieu
+            // de la date réelle. On ignore donc les dates nulles.
+            // date_dossier <= CURDATE() : un acompte daté dans le FUTUR (chèque post-daté / faute de
+            // saisie) n'est pas encore reçu → on l'ignore (comme la pose, cf. INSTALLED).
+            "(SELECT MIN(NULLIF(sd.date_dossier, '0000-00-00')) FROM iso_suivi_dossier sd
+               WHERE sd.id_project = e.id_project AND sd.id_type = 11
+                 AND sd.status_dossier IN (7,10,18,19,25,26)
+                 AND sd.date_dossier <= CURDATE()) AS acompte_date",
+            // acompte_paye = existence d'une ligne d'acompte encaissé (INDÉPENDANT de la date exacte : un
+            // acompte reçu mais saisi sans date reste « payé »). Même garde anti-futur que l'éligibilité.
+            "(SELECT COUNT(*) FROM iso_suivi_dossier sd
+               WHERE sd.id_project = e.id_project AND sd.id_type = 11
+                 AND sd.status_dossier IN (7,10,18,19,25,26)
+                 AND sd.date_dossier <= CURDATE()) AS acompte_count",
             'e.date_create',
             'e.user_create',
         ]);
@@ -826,12 +888,13 @@ final class EstimatesStore
             'accord_mairie'     => in_array((int) ($r['status_dpm'] ?? 0), [2, 13], true),
             'payment_status'    => (int) ($r['status_paiement'] ?? 0),
             'payment_date'      => $this->date($r['date_paiement'] ?? null),     // paiement COURANT (peut être le solde)
-            // Acompte encaissé = statut d'acompte OU au-delà (solde/instal impliquent l'acompte).
-            'acompte_paye'      => in_array((int) ($r['status_paiement'] ?? 0), [3,7,10,11,12,17,18,19,20,21,22,23,24,25,26], true),
-            'acompte_date'      => $this->date($r['date_paiement'] ?? null),     // approx (date paiement courant)
+            // Acompte : date RÉELLE du 1er acompte (iso_suivi_dossier) → survit au solde, exacte.
+            'acompte_date'      => $this->date($r['acompte_date'] ?? null),
+            'acompte_paye'      => ((int) ($r['acompte_count'] ?? 0)) > 0,
             'total_ht'          => (float)  $r['global_ht'],
             'total_ttc'         => (float)  $r['global_ttc'],
             'reste_a_charge'    => (float)  $r['reste_a_charge'],
+            'pac_1euro'         => ((int) ($r['is_pac_1euro'] ?? 0)) === 1,   // PAC à 1 euro (flag CRM devis)
             'fee_fixed_amount'  => (float)  $r['fee_fixed_amount'],
             'created_at'        => $r['date_create'] ?: null,
             'affiliation_lead'   => $r['affiliation_lead'] ?? null,
