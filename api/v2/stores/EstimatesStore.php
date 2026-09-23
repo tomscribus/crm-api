@@ -175,7 +175,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->lineAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines'], (float) ($est['total_ttc'] ?? 0));
         }
 
         return [
@@ -269,7 +269,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->lineAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines'], (float) ($est['total_ttc'] ?? 0));
         }
 
         return [
@@ -556,7 +556,7 @@ final class EstimatesStore
 
         foreach ($estimates as &$est) {
             $est['lines'] = $linesMap[$est['id']] ?? [];
-            $est        += $this->lineAggregates($est['lines']);
+            $est        += $this->lineAggregates($est['lines'], (float) ($est['total_ttc'] ?? 0));
         }
         unset($est);
 
@@ -607,7 +607,7 @@ final class EstimatesStore
         $est          = $this->serialize($row);
         $linesMap     = $this->fetchLinesMap([$id]);
         $est['lines'] = $linesMap[$id] ?? [];
-        $est         += $this->lineAggregates($est['lines']);
+        $est         += $this->lineAggregates($est['lines'], (float) ($est['total_ttc'] ?? 0));
         return $est;
     }
 
@@ -620,6 +620,12 @@ final class EstimatesStore
             'i.id_prestation_material',
             'i.id_prestation',
             'i.id_type_ope',
+            // Id matériel RÉSOLU (même clé que la jointure) + is_pose : servent au calcul de la
+            // remise commerciale (identification des remises Verlaine, et séparation de la ligne
+            // MATÉRIEL de la ligne POSE — un même matériel est éclaté en deux lignes, la 1re
+            // tarifée par price_material, la 2e par price_pose).
+            'COALESCE(NULLIF(i.id_material_pac, 0), i.id_material) AS material_id',
+            'i.is_pose',
             'i.desc_material',
             'i.qty',
             'i.qty_material',
@@ -663,6 +669,8 @@ final class EstimatesStore
             $opTypeId = (int) $r['id_type_ope'];
             $map[(int) $r['id_prestation']][] = [
                 'id'                  => (int)    $r['id_prestation_material'],
+                'material_id'         => (int)    ($r['material_id'] ?? 0),
+                'is_pose'             => ((int)   ($r['is_pose'] ?? 0)) === 1,
                 'operation_type_id'   => $opTypeId,
                 'operation_type_name' => (string) ($r['name_type_ope'] ?? ''),
                 'operation_category'  => $operationCategories[$opTypeId] ?? null,
@@ -779,32 +787,102 @@ final class EstimatesStore
     }
 
     /**
-     * Remise COMMERCIALE du devis = somme des lignes de remise (ttc < 0) qui n'ont AUCUN
-     * matériel catalogue de remise (price_material / price_pose / price_deee tous à 0).
-     * Une remise VERLAINE (Consuel, F&F « AGENCE UNIQUEMENT »…) a un matériel dédié avec
-     * price_material ≠ 0 — MÊME si le commercial en fait varier le montant (F&F saisi à
-     * -2000 alors que son catalogue vaut -500) → toujours exclue. Une remise commerciale
-     * est une ligne libre sans matériel (tous les prix à 0) → comptée.
-     * Cf. la règle PV « Malus remise commerciale (-200) » côté moteur.
+     * Matériels de remise VERLAINE (offres officielles) — LISTE D'EXCLUSION. Une ligne négative
+     * portant l'un de ces matériels est une remise maison (Consuel, F&F, promos saisonnières,
+     * primes…), PAS un geste du commercial → déduite de l'écart au tarif. Liste CONTRÔLÉE : à
+     * compléter quand une nouvelle offre officielle est créée côté CRM.
+     * (Ids résolus — COALESCE(id_material_pac, id_material) — vérifiés sur la base 09/2026.)
      */
-    private function remiseCommerciale(array $lines): float
+    private const VERLAINE_REMISE_MATERIALS = [
+        1655,             // Remise CONSUEL
+        1658, 1657, 1572, // Remise F&F / Friends & Family (AGENCE)
+        1659, 1896,       // Remise fin de mois (+ 28/02)
+        1948, 1947,       // Black Friday (+ OFFRE 2026)
+        1977,             // Offre de Noël 2026
+        2027,             // Offre – Prime Verlaine
+        1548,             // MaPrimeVerlaine
+        3206,             // Remise Alerte Canicule
+        1666,             // Thermostat offert
+        1645,             // Offre TRIO
+        1604, 3240,       // Offre rentrée 2026 / borne offerte
+    ];
+
+    /**
+     * SURCHARGE du tarif de référence d'une offre PV, par id matériel. Par défaut la référence
+     * est `price_material + price_pose` DU MATÉRIEL POSÉ SUR LE DEVIS — vérifié sur 2 mois : elle
+     * tombe exactement sur le total le plus fréquent (GV 3/6/9 kWc → 6 990 / 10 490 / 13 490).
+     * Cette table ne sert qu'à corriger un tarif catalogue erroné sans toucher au CRM
+     * (ex. « GV 3 kWc à 7 390 » : 15 devis, aucun vendu à ce prix → entrée suspecte).
+     * Format : id_material => prix TTC de référence (matériel + pose).
+     */
+    private const PV_OFFER_REFERENCE_OVERRIDE = [
+        // 1234 => 6990,
+    ];
+
+    /**
+     * Remise COMMERCIALE d'un devis PV = ce que le commercial a consenti de sa poche.
+     *
+     * Principe (validé sur données réelles, PV pur août 2026) : on ne cherche PLUS à classer
+     * chaque ligne de remise (impossible — un même matériel porte des remises commerciales ET
+     * des campagnes Verlaine, et beaucoup de campagnes sont saisies en texte libre). On compare
+     * le devis à son TARIF DE RÉFÉRENCE, puis on retranche les remises maison reconnues :
+     *
+     *   1. référence = price_material + price_pose de l'offre PV posée sur le devis
+     *   2. écart     = référence − total TTC du devis     (≤ 0 → aucune remise : devis au tarif
+     *                  ou au-dessus, c.-à-d. avec options → hors périmètre, décision métier)
+     *   3. verlaine  = Σ |lignes négatives ∈ liste d'exclusion|
+     *   4. remise    = max(0, écart − verlaine)
+     *
+     * Limite assumée : une campagne Verlaine saisie en LIGNE LIBRE (sans matériel dédié) n'est
+     * pas reconnue → comptée comme commerciale (~12 % des devis sous le tarif, mesuré). Le champ
+     * CRM « type de remise » demandé par ailleurs ramènera ce taux à zéro.
+     *
+     * Renvoie 0 pour tout devis sans offre PV identifiable (PAC, ITE…) : la règle de malus
+     * « Malus remise commerciale (-200) » ne vit que dans le groupe PV.
+     */
+    private function remiseCommerciale(array $lines, float $globalTtc): float
     {
-        $total = 0.0;
+        // 1. Tarif de référence = celui du matériel d'offre RÉELLEMENT posé (plusieurs matériels
+        //    coexistent pour un même couple offre/puissance : variantes, révisions tarifaires).
+        //    On prend le plus élevé si le devis porte plusieurs lignes d'offre.
+        $reference = 0.0;
+        foreach ($lines as $l) {
+            if (!empty($l['is_pose'])) continue;                                   // ligne MATÉRIEL only
+            if (stripos((string) ($l['material_brand'] ?? ''), 'OFFRE') !== 0) continue;
+            $priceMaterial = (float) ($l['price_material'] ?? 0);
+            if ($priceMaterial <= 0) continue;
+            $candidate = self::PV_OFFER_REFERENCE_OVERRIDE[(int) ($l['material_id'] ?? 0)]
+                      ?? ($priceMaterial + (float) ($l['price_pose'] ?? 0));
+            if ($candidate > $reference) $reference = (float) $candidate;
+        }
+        if ($reference <= 0) return 0.0;                 // pas d'offre PV → hors périmètre
+
+        // 2. Écart au tarif. Devis vendu au tarif ou au-dessus (options) → rien à signaler.
+        $ecart = $reference - $globalTtc;
+        if ($ecart <= 0) return 0.0;
+
+        // 3. Remises Verlaine officielles présentes sur le devis (à leur montant SAISI : si le
+        //    commercial gonfle un F&F, l'excédent reste dans l'écart et sera donc compté).
+        $verlaine = 0.0;
         foreach ($lines as $l) {
             $ttc = (float) ($l['total_ttc'] ?? 0);
             if ($ttc >= 0) continue;
-            $hasCatalog = abs((float) ($l['price_material'] ?? 0)) >= 0.01
-                       || abs((float) ($l['price_pose']     ?? 0)) >= 0.01
-                       || abs((float) ($l['price_deee']     ?? 0)) >= 0.01;
-            if (!$hasCatalog) $total += $ttc;   // ligne sans matériel catalogue = remise commerciale
+            if (in_array((int) ($l['material_id'] ?? 0), self::VERLAINE_REMISE_MATERIALS, true)) {
+                $verlaine += -$ttc;
+            }
         }
-        return -$total;   // positif = montant de la remise commerciale
+
+        // 4. Ce qui reste inexpliqué = le geste commercial.
+        return round(max(0.0, $ecart - $verlaine), 2);
     }
 
-    /** Agrégats dérivés des lignes, fusionnés dans le devis (ITE + remise commerciale). */
-    private function lineAggregates(array $lines): array
+    /** Agrégats dérivés des lignes, fusionnés dans le devis (ITE + remise commerciale).
+     *  `$globalTtc` = total TTC du devis : la remise commerciale se mesure par l'écart au tarif
+     *  de référence de l'offre, donc au niveau DEVIS et pas ligne à ligne. */
+    private function lineAggregates(array $lines, float $globalTtc = 0.0): array
     {
-        return $this->iteAggregates($lines) + ['remise_commerciale' => $this->remiseCommerciale($lines)];
+        return $this->iteAggregates($lines)
+             + ['remise_commerciale' => $this->remiseCommerciale($lines, $globalTtc)];
     }
 
     private function cols(): string
